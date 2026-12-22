@@ -1,0 +1,649 @@
+{
+  "format": "owlroot-pack",
+  "version": 1,
+  "engine": 1,
+  "id": "nightroot.ad-recon",
+  "packVersion": "1.0.0",
+  "name": "استطلاع Active Directory",
+  "name_en": "Active Directory recon",
+  "description_ar": "يجمع معلومات مجال Active Directory بالقراءة فقط: وحدات التحكم، والمستخدمون، والمجموعات، وسياسة كلمات المرور، والثقات، وقوالب الشهادات. لا يخمّن كلمات مرور ولا يطلب تذاكر لكسرها. الهدف هو وحدة التحكم، واستبدل {DOMAIN} و{USER} قبل التشغيل.",
+  "description_en": "Collects information about an Active Directory domain by reading only: controllers, users, groups, password policy, trusts and certificate templates. It guesses no passwords and requests no tickets to crack. The target is the domain controller; replace {DOMAIN} and {USER} before running.",
+  "publisher": "NIGHT ROOT",
+  "tools": [
+    {
+      "id": "dc-discovery",
+      "name": "DC discovery",
+      "icon": "DC",
+      "binary": "dig",
+      "package": "bind9-dnsutils",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يجد وحدات التحكم بالمجال من سجلات DNS.",
+      "description_en": "Finds the domain controllers from DNS records.",
+      "commands": [
+        {
+          "id": "dc",
+          "category": "اكتشاف المجال",
+          "category_en": "Finding the domain",
+          "command": "dig +short SRV _ldap._tcp.dc._msdcs.{DOMAIN} @{TARGET}",
+          "description_ar": "يعرض كل وحدات التحكم المسجلة للمجال.",
+          "description_en": "Lists every domain controller registered for the domain.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "+short",
+              "ar": "النتيجة فقط",
+              "en": "The answer only"
+            },
+            {
+              "flag": "@",
+              "ar": "خادم DNS الذي يُسأل",
+              "en": "The DNS server to ask"
+            }
+          ],
+          "tags": [
+            "dns",
+            "srv",
+            "dc"
+          ]
+        },
+        {
+          "id": "pdc",
+          "category": "اكتشاف المجال",
+          "category_en": "Finding the domain",
+          "command": "dig +short SRV _ldap._tcp.pdc._msdcs.{DOMAIN} @{TARGET}",
+          "description_ar": "يعرض وحدة التحكم الرئيسية (PDC).",
+          "description_en": "Shows the primary domain controller (PDC).",
+          "flags": [
+            {
+              "flag": "+short",
+              "ar": "النتيجة فقط",
+              "en": "The answer only"
+            }
+          ],
+          "tags": [
+            "dns",
+            "pdc"
+          ]
+        },
+        {
+          "id": "gc",
+          "category": "اكتشاف المجال",
+          "category_en": "Finding the domain",
+          "command": "dig +short SRV _gc._tcp.{DOMAIN} @{TARGET}",
+          "description_ar": "يعرض خوادم الفهرس العام للغابة.",
+          "description_en": "Lists the global catalog servers of the forest.",
+          "flags": [
+            {
+              "flag": "+short",
+              "ar": "النتيجة فقط",
+              "en": "The answer only"
+            }
+          ],
+          "tags": [
+            "dns",
+            "global catalog"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rpcclient",
+      "name": "rpcclient",
+      "icon": "RP",
+      "binary": "rpcclient",
+      "package": "smbclient",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يسأل وحدة التحكم عبر RPC عن المستخدمين والمجموعات والسياسات.",
+      "description_en": "Asks a domain controller over RPC about users, groups and policies.",
+      "commands": [
+        {
+          "id": "anonymous",
+          "category": "بلا حساب",
+          "category_en": "Without an account",
+          "command": "rpcclient -U '' -N {TARGET} -c 'lsaquery'",
+          "description_ar": "يتحقق من أن وحدة التحكم تقبل جلسة بلا اسم مستخدم. النجاح نفسه ملاحظة تستحق التقرير.",
+          "description_en": "Checks whether the controller accepts a session with no user name. Success is itself a finding.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-N",
+              "ar": "بلا كلمة مرور",
+              "en": "No password"
+            }
+          ],
+          "tags": [
+            "null session",
+            "anonymous"
+          ]
+        },
+        {
+          "id": "users",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'enumdomusers'",
+          "description_ar": "يعرض كل مستخدمي المجال مع معرفاتهم.",
+          "description_en": "Lists every user of the domain with their ids.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-U",
+              "ar": "اسم المستخدم. تُطلب كلمة المرور عند التشغيل، فلا تُحفظ في سجل الأوامر",
+              "en": "The user name. The password is asked for when it runs, so it is not kept in the shell history"
+            },
+            {
+              "flag": "-c",
+              "ar": "الأمر المطلوب تنفيذه",
+              "en": "The command to run"
+            }
+          ],
+          "tags": [
+            "users",
+            "مستخدمون"
+          ]
+        },
+        {
+          "id": "descriptions",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'querydispinfo'",
+          "description_ar": "يعرض المستخدمين مع حقل الوصف. قد يكتب فيه بعض المسؤولين كلمات مرور.",
+          "description_en": "Lists users with their description field, where some administrators write passwords.",
+          "flags": [
+            {
+              "flag": "-U",
+              "ar": "اسم المستخدم. تُطلب كلمة المرور عند التشغيل، فلا تُحفظ في سجل الأوامر",
+              "en": "The user name. The password is asked for when it runs, so it is not kept in the shell history"
+            },
+            {
+              "flag": "-c",
+              "ar": "الأمر المطلوب تنفيذه",
+              "en": "The command to run"
+            }
+          ],
+          "tags": [
+            "users",
+            "description",
+            "وصف"
+          ]
+        },
+        {
+          "id": "groups",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'enumdomgroups'",
+          "description_ar": "يعرض مجموعات المجال.",
+          "description_en": "Lists the domain's groups.",
+          "flags": [
+            {
+              "flag": "-U",
+              "ar": "اسم المستخدم. تُطلب كلمة المرور عند التشغيل، فلا تُحفظ في سجل الأوامر",
+              "en": "The user name. The password is asked for when it runs, so it is not kept in the shell history"
+            },
+            {
+              "flag": "-c",
+              "ar": "الأمر المطلوب تنفيذه",
+              "en": "The command to run"
+            }
+          ],
+          "tags": [
+            "groups",
+            "مجموعات"
+          ]
+        },
+        {
+          "id": "policy",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'getdompwinfo'",
+          "description_ar": "يعرض أقل طول لكلمة المرور وخصائصها. للحد المسموح من المحاولات استعمل enum4linux-ng.",
+          "description_en": "Shows the minimum password length and properties. For the lockout threshold use enum4linux-ng.",
+          "flags": [
+            {
+              "flag": "-U",
+              "ar": "اسم المستخدم. تُطلب كلمة المرور عند التشغيل، فلا تُحفظ في سجل الأوامر",
+              "en": "The user name. The password is asked for when it runs, so it is not kept in the shell history"
+            },
+            {
+              "flag": "-c",
+              "ar": "الأمر المطلوب تنفيذه",
+              "en": "The command to run"
+            }
+          ],
+          "tags": [
+            "password policy",
+            "سياسة"
+          ]
+        },
+        {
+          "id": "trusts",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'dsenumdomtrusts'",
+          "description_ar": "يعرض الثقات بين هذا المجال وغيره.",
+          "description_en": "Lists the trusts between this domain and others.",
+          "flags": [
+            {
+              "flag": "-U",
+              "ar": "اسم المستخدم. تُطلب كلمة المرور عند التشغيل، فلا تُحفظ في سجل الأوامر",
+              "en": "The user name. The password is asked for when it runs, so it is not kept in the shell history"
+            },
+            {
+              "flag": "-c",
+              "ar": "الأمر المطلوب تنفيذه",
+              "en": "The command to run"
+            }
+          ],
+          "tags": [
+            "trusts",
+            "ثقات"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "enum4linux-ng",
+      "name": "enum4linux-ng",
+      "icon": "E4",
+      "binary": "enum4linux-ng",
+      "package": "enum4linux-ng",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يجمع ما تكشفه وحدة التحكم عبر SMB وRPC وLDAP في تقرير واحد.",
+      "description_en": "Gathers what a controller reveals over SMB, RPC and LDAP in one report.",
+      "commands": [
+        {
+          "id": "all",
+          "category": "بلا حساب",
+          "category_en": "Without an account",
+          "command": "enum4linux-ng -A {TARGET}",
+          "description_ar": "كل الفحوص البسيطة بلا حساب.",
+          "description_en": "All the simple checks without an account.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-A",
+              "ar": "كل الفحوص البسيطة",
+              "en": "All the simple checks"
+            }
+          ],
+          "tags": [
+            "smb",
+            "enumeration"
+          ]
+        },
+        {
+          "id": "policy",
+          "category": "بلا حساب",
+          "category_en": "Without an account",
+          "command": "enum4linux-ng -P {TARGET}",
+          "description_ar": "سياسة كلمات المرور وحد قفل الحسابات.",
+          "description_en": "The password policy and the account lockout threshold.",
+          "flags": [
+            {
+              "flag": "-P",
+              "ar": "سياسة كلمات المرور",
+              "en": "Password policy"
+            }
+          ],
+          "tags": [
+            "password policy",
+            "lockout",
+            "سياسة"
+          ]
+        },
+        {
+          "id": "json",
+          "category": "بلا حساب",
+          "category_en": "Without an account",
+          "command": "enum4linux-ng -A -oJ ./ad-report {TARGET}",
+          "description_ar": "يحفظ النتيجة في ad-report.json للتقرير.",
+          "description_en": "Saves the result in ad-report.json for a report.",
+          "flags": [
+            {
+              "flag": "-oJ",
+              "ar": "ملف JSON، يُضاف الامتداد تلقائياً",
+              "en": "A JSON file; the extension is added"
+            }
+          ],
+          "tags": [
+            "json",
+            "report"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "smbclient",
+      "name": "smbclient",
+      "icon": "SM",
+      "binary": "smbclient",
+      "package": "smbclient",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يعرض المشاركات ومحتواها.",
+      "description_en": "Lists shares and what they hold.",
+      "commands": [
+        {
+          "id": "anonymous",
+          "category": "بلا حساب",
+          "category_en": "Without an account",
+          "command": "smbclient -N -L //{TARGET}",
+          "description_ar": "يعرض المشاركات المتاحة بلا حساب.",
+          "description_en": "Lists the shares available without an account.",
+          "flags": [
+            {
+              "flag": "-N",
+              "ar": "بلا كلمة مرور",
+              "en": "No password"
+            },
+            {
+              "flag": "-L",
+              "ar": "قائمة المشاركات",
+              "en": "List the shares"
+            }
+          ],
+          "tags": [
+            "shares",
+            "مشاركات"
+          ]
+        },
+        {
+          "id": "shares",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "smbclient -L //{TARGET} -U '{USER}'",
+          "description_ar": "يعرض المشاركات التي يراها هذا الحساب.",
+          "description_en": "Lists the shares this account sees.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-U",
+              "ar": "اسم المستخدم. تُطلب كلمة المرور عند التشغيل، فلا تُحفظ في سجل الأوامر",
+              "en": "The user name. The password is asked for when it runs, so it is not kept in the shell history"
+            },
+            {
+              "flag": "-L",
+              "ar": "قائمة المشاركات",
+              "en": "List the shares"
+            }
+          ],
+          "tags": [
+            "shares",
+            "مشاركات"
+          ]
+        },
+        {
+          "id": "sysvol",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "smbclient //{TARGET}/SYSVOL -U '{USER}' -c 'recurse ON; ls'",
+          "description_ar": "يعرض ملفات السياسات والسكربتات في SYSVOL، ويقرؤها كل مستخدم في المجال. لا ينزّل شيئاً.",
+          "description_en": "Lists the policies and scripts in SYSVOL, which every domain user can read. Downloads nothing.",
+          "flags": [
+            {
+              "flag": "-U",
+              "ar": "اسم المستخدم. تُطلب كلمة المرور عند التشغيل، فلا تُحفظ في سجل الأوامر",
+              "en": "The user name. The password is asked for when it runs, so it is not kept in the shell history"
+            },
+            {
+              "flag": "-c",
+              "ar": "الأوامر المطلوب تنفيذها",
+              "en": "The commands to run"
+            }
+          ],
+          "tags": [
+            "sysvol",
+            "gpo"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ldapdomaindump",
+      "name": "ldapdomaindump",
+      "icon": "LD",
+      "binary": "ldapdomaindump",
+      "package": "python3-ldapdomaindump",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يقرأ المجال عبر LDAP ويكتب جداول HTML وJSON.",
+      "description_en": "Reads the domain over LDAP and writes HTML and JSON tables.",
+      "commands": [
+        {
+          "id": "dump",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "ldapdomaindump -u '{DOMAIN}\\{USER}' -o ldap {TARGET}",
+          "description_ar": "يحفظ المستخدمين والمجموعات والأجهزة والسياسة في المجلد ldap. تُطلب كلمة المرور عند التشغيل.",
+          "description_en": "Saves users, groups, computers and the policy in the folder ldap. The password is asked for when it runs.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-u",
+              "ar": "المجال ثم المستخدم",
+              "en": "The domain, then the user"
+            },
+            {
+              "flag": "-o",
+              "ar": "مجلد النتائج",
+              "en": "The result folder"
+            }
+          ],
+          "tags": [
+            "ldap",
+            "users",
+            "report"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bloodhound",
+      "name": "BloodHound.py",
+      "icon": "BH",
+      "binary": "bloodhound-python",
+      "package": "bloodhound.py",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يجمع علاقات المجال لتحليلها في BloodHound 4.2 و4.3. نسخة BloodHound CE تحتاج جامعاً آخر.",
+      "description_en": "Collects the domain's relations to study in BloodHound 4.2 and 4.3. BloodHound CE needs another collector.",
+      "commands": [
+        {
+          "id": "dc-only",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "bloodhound-python -d {DOMAIN} -u '{USER}' -ns {TARGET} -c DCOnly --zip",
+          "description_ar": "يجمع من وحدة التحكم فقط دون الاتصال بأجهزة المستخدمين، فهو أهدأ. تُطلب كلمة المرور عند التشغيل.",
+          "description_en": "Collects from the controller only, without contacting users' machines, so it is quieter. The password is asked for when it runs.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-ns",
+              "ar": "خادم DNS",
+              "en": "The DNS server"
+            },
+            {
+              "flag": "-c DCOnly",
+              "ar": "من وحدة التحكم فقط",
+              "en": "From the controller only"
+            },
+            {
+              "flag": "--zip",
+              "ar": "ملف واحد مضغوط",
+              "en": "One zip file"
+            }
+          ],
+          "tags": [
+            "bloodhound",
+            "graph"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "certipy",
+      "name": "Certipy",
+      "icon": "CP",
+      "binary": "certipy-ad",
+      "package": "certipy-ad",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يعرض خدمات الشهادات في المجال وقوالبها الضعيفة. هذه الأوامر تقرأ فقط ولا تطلب شهادات.",
+      "description_en": "Shows the domain's certificate services and their weak templates. These commands read only and request no certificates.",
+      "commands": [
+        {
+          "id": "find",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "certipy-ad find -u '{USER}@{DOMAIN}' -dc-ip {TARGET} -enabled -stdout",
+          "description_ar": "يعرض سلطات الشهادات والقوالب المفعلة. تُطلب كلمة المرور عند التشغيل.",
+          "description_en": "Shows the certificate authorities and enabled templates. The password is asked for when it runs.",
+          "flags": [
+            {
+              "flag": "-enabled",
+              "ar": "القوالب المفعلة فقط",
+              "en": "Enabled templates only"
+            },
+            {
+              "flag": "-stdout",
+              "ar": "النتيجة على الشاشة",
+              "en": "The result on screen"
+            }
+          ],
+          "tags": [
+            "adcs",
+            "certificates",
+            "شهادات"
+          ]
+        },
+        {
+          "id": "vulnerable",
+          "category": "بحساب عادي",
+          "category_en": "With an ordinary account",
+          "command": "certipy-ad find -u '{USER}@{DOMAIN}' -dc-ip {TARGET} -vulnerable -stdout",
+          "description_ar": "يعرض القوالب التي قد تسمح برفع الصلاحيات (ESC).",
+          "description_en": "Shows templates that may allow privilege escalation (ESC).",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-vulnerable",
+              "ar": "القوالب الضعيفة فقط",
+              "en": "Weak templates only"
+            }
+          ],
+          "tags": [
+            "adcs",
+            "esc"
+          ]
+        }
+      ]
+    }
+  ],
+  "recipes": [
+    {
+      "title": "استطلاع مجال بلا حساب",
+      "title_en": "Domain recon without an account",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "ما يستطيع أي جهاز في الشبكة أن يعرفه عن المجال.",
+      "description_en": "What any machine on the network can learn about the domain.",
+      "steps": [
+        {
+          "command": "nmap -sV --open -p 53,88,135,139,389,445,464,593,636,3268,3269,5985,9389 {TARGET}",
+          "description_ar": "يتأكد من أن الهدف وحدة تحكم من منافذها.",
+          "description_en": "Confirms from its ports that the target is a controller."
+        },
+        {
+          "command": "nmap -p 389 --script ldap-rootdse {TARGET}",
+          "description_ar": "يقرأ اسم المجال والغابة من LDAP بلا حساب.",
+          "description_en": "Reads the domain and forest name from LDAP without an account."
+        },
+        {
+          "command": "nmap -p 445 --script smb2-security-mode {TARGET}",
+          "description_ar": "يتحقق من إلزام توقيع SMB.",
+          "description_en": "Checks whether SMB signing is required."
+        },
+        {
+          "command": "rpcclient -U '' -N {TARGET} -c 'lsaquery'",
+          "description_ar": "يجرّب جلسة بلا اسم مستخدم.",
+          "description_en": "Tries a session with no user name."
+        },
+        {
+          "command": "enum4linux-ng -A {TARGET}",
+          "description_ar": "يجمع كل ما هو متاح بلا حساب.",
+          "description_en": "Gathers everything available without an account."
+        }
+      ]
+    },
+    {
+      "title": "استطلاع مجال بحساب عادي",
+      "title_en": "Domain recon with an ordinary account",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "ما يستطيع أي مستخدم في المجال أن يقرأه. استبدل {DOMAIN} و{USER}، وتُطلب كلمة المرور في كل خطوة.",
+      "description_en": "What any user of the domain can read. Replace {DOMAIN} and {USER}; each step asks for the password.",
+      "steps": [
+        {
+          "command": "dig +short SRV _ldap._tcp.dc._msdcs.{DOMAIN} @{TARGET}",
+          "description_ar": "يعرض كل وحدات التحكم المسجلة للمجال.",
+          "description_en": "Lists every domain controller registered for the domain."
+        },
+        {
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'enumdomusers'",
+          "description_ar": "يعرض كل مستخدمي المجال مع معرفاتهم.",
+          "description_en": "Lists every user of the domain with their ids."
+        },
+        {
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'querydispinfo'",
+          "description_ar": "يعرض المستخدمين مع حقل الوصف. قد يكتب فيه بعض المسؤولين كلمات مرور.",
+          "description_en": "Lists users with their description field, where some administrators write passwords."
+        },
+        {
+          "command": "rpcclient -U '{USER}' {TARGET} -c 'dsenumdomtrusts'",
+          "description_ar": "يعرض الثقات بين هذا المجال وغيره.",
+          "description_en": "Lists the trusts between this domain and others."
+        },
+        {
+          "command": "smbclient -L //{TARGET} -U '{USER}'",
+          "description_ar": "يعرض المشاركات التي يراها هذا الحساب.",
+          "description_en": "Lists the shares this account sees."
+        },
+        {
+          "command": "ldapdomaindump -u '{DOMAIN}\\{USER}' -o ldap {TARGET}",
+          "description_ar": "يحفظ المستخدمين والمجموعات والأجهزة والسياسة في المجلد ldap. تُطلب كلمة المرور عند التشغيل.",
+          "description_en": "Saves users, groups, computers and the policy in the folder ldap. The password is asked for when it runs."
+        },
+        {
+          "command": "bloodhound-python -d {DOMAIN} -u '{USER}' -ns {TARGET} -c DCOnly --zip",
+          "description_ar": "يجمع من وحدة التحكم فقط دون الاتصال بأجهزة المستخدمين، فهو أهدأ. تُطلب كلمة المرور عند التشغيل.",
+          "description_en": "Collects from the controller only, without contacting users' machines, so it is quieter. The password is asked for when it runs."
+        },
+        {
+          "command": "certipy-ad find -u '{USER}@{DOMAIN}' -dc-ip {TARGET} -vulnerable -stdout",
+          "description_ar": "يعرض القوالب التي قد تسمح برفع الصلاحيات (ESC).",
+          "description_en": "Shows templates that may allow privilege escalation (ESC)."
+        }
+      ]
+    }
+  ],
+  "parsers": [
+    {
+      "id": "nxc",
+      "program": "nxc",
+      "shows": "ports",
+      "lines": [
+        "^(?<service>[A-Z][A-Z0-9-]{1,11})\\s+(?<host>\\d{1,3}(?:\\.\\d{1,3}){3})\\s+(?<port>\\d{1,5})\\s+\\S+\\s+\\[\\*\\]\\s+(?<version>.+?)\\s*$"
+      ]
+    },
+    {
+      "id": "netexec",
+      "program": "netexec",
+      "shows": "ports",
+      "lines": [
+        "^(?<service>[A-Z][A-Z0-9-]{1,11})\\s+(?<host>\\d{1,3}(?:\\.\\d{1,3}){3})\\s+(?<port>\\d{1,5})\\s+\\S+\\s+\\[\\*\\]\\s+(?<version>.+?)\\s*$"
+      ]
+    }
+  ]
+}

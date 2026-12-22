@@ -1,0 +1,5 @@
+# A pack is known by its hash: Git must not change a byte.
+*.owlpack -text
+index.json -text
+index.json.sig -text
+store.json -text

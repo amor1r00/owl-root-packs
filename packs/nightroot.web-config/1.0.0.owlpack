@@ -1,0 +1,464 @@
+{
+  "format": "owlroot-pack",
+  "version": 1,
+  "engine": 1,
+  "id": "nightroot.web-config",
+  "packVersion": "1.0.0",
+  "name": "فحص إعدادات الويب",
+  "name_en": "Web configuration check",
+  "description_ar": "يراجع إعدادات خادم الويب الأمنية: الترويسات، والكوكيز، وإعادة التوجيه، وسياسة CORS، والملفات المكشوفة، وTLS، والشهادة. طلبات قراءة عادية بلا حمولات هجومية. اكتب الهدف اسماً أو عنواناً بلا https.",
+  "description_en": "Reviews a web server's security settings: headers, cookies, redirects, CORS, exposed files, TLS and the certificate. Ordinary read requests, no attack payloads. Write the target as a name or address without https.",
+  "publisher": "NIGHT ROOT",
+  "tools": [
+    {
+      "id": "http",
+      "name": "HTTP check",
+      "icon": "HC",
+      "binary": "curl",
+      "package": "curl",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يقرأ ردود خادم الويب بأداة curl ليكشف إعدادات ناقصة أو معلومات زائدة.",
+      "description_en": "Reads a web server's answers with curl to find missing settings or needless disclosure.",
+      "commands": [
+        {
+          "id": "security-headers",
+          "category": "الترويسات",
+          "category_en": "Headers",
+          "command": "curl -s --max-time 15 -o /dev/null -D - https://{TARGET}/ | grep -iE '^(strict-transport-security|content-security-policy|x-frame-options|x-content-type-options|referrer-policy|permissions-policy):'",
+          "description_ar": "يعرض ترويسات الحماية الموجودة فقط. أي ترويسة لا تظهر في النتيجة فهي ناقصة.",
+          "description_en": "Shows only the security headers that are present. One that is not in the result is missing.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-D -",
+              "ar": "يطبع ترويسات الرد",
+              "en": "Prints the response headers"
+            },
+            {
+              "flag": "--max-time",
+              "ar": "أقصى مدة بالثواني",
+              "en": "Time limit in seconds"
+            }
+          ],
+          "tags": [
+            "headers",
+            "hsts",
+            "csp",
+            "ترويسات"
+          ]
+        },
+        {
+          "id": "all-headers",
+          "category": "الترويسات",
+          "category_en": "Headers",
+          "command": "curl -sS --max-time 15 -o /dev/null -D - https://{TARGET}/",
+          "description_ar": "يعرض كل ترويسات الرد، ومنها نوع الخادم وإصداره إن كشفهما.",
+          "description_en": "Shows every response header, including the server and its version if it reveals them.",
+          "flags": [
+            {
+              "flag": "-D -",
+              "ar": "يطبع ترويسات الرد",
+              "en": "Prints the response headers"
+            },
+            {
+              "flag": "--max-time",
+              "ar": "أقصى مدة بالثواني",
+              "en": "Time limit in seconds"
+            }
+          ],
+          "tags": [
+            "headers",
+            "server",
+            "ترويسات"
+          ]
+        },
+        {
+          "id": "cookies",
+          "category": "الترويسات",
+          "category_en": "Headers",
+          "command": "curl -s --max-time 15 -o /dev/null -D - https://{TARGET}/ | grep -i '^set-cookie:'",
+          "description_ar": "يعرض الكوكيز التي يضعها الخادم. تأكد من وجود Secure وHttpOnly وSameSite لكوكيز الجلسة.",
+          "description_en": "Shows the cookies the server sets. Session cookies should have Secure, HttpOnly and SameSite.",
+          "flags": [
+            {
+              "flag": "--max-time",
+              "ar": "أقصى مدة بالثواني",
+              "en": "Time limit in seconds"
+            }
+          ],
+          "tags": [
+            "cookies",
+            "كوكيز"
+          ]
+        },
+        {
+          "id": "redirect",
+          "category": "سلوك الخادم",
+          "category_en": "Server behaviour",
+          "command": "curl -s --max-time 15 -o /dev/null -w '%{http_code} -> %{redirect_url}\\n' http://{TARGET}/",
+          "description_ar": "يتحقق من أن الاتصال غير المشفر يُحوَّل إلى https.",
+          "description_en": "Checks that a plain connection is sent to https.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-w",
+              "ar": "ما يُطبع لكل عنوان: رمز الحالة ثم العنوان",
+              "en": "What is printed for each address: status, then address"
+            },
+            {
+              "flag": "--max-time",
+              "ar": "أقصى مدة بالثواني",
+              "en": "Time limit in seconds"
+            }
+          ],
+          "tags": [
+            "redirect",
+            "https",
+            "تحويل"
+          ]
+        },
+        {
+          "id": "cors",
+          "category": "سلوك الخادم",
+          "category_en": "Server behaviour",
+          "command": "curl -s --max-time 15 -o /dev/null -D - -H 'Origin: https://owl-check.invalid' https://{TARGET}/ | grep -i '^access-control-'",
+          "description_ar": "يرسل طلباً من موقع غريب ويعرض ما يسمح به الخادم. إذا أعاد العنوان الغريب مع allow-credentials: true فالإعداد خطر.",
+          "description_en": "Sends a request from an unknown site and shows what the server allows. If it returns that origin with allow-credentials: true, the setting is dangerous.",
+          "flags": [
+            {
+              "flag": "-H",
+              "ar": "يضيف ترويسة إلى الطلب",
+              "en": "Adds a request header"
+            },
+            {
+              "flag": "--max-time",
+              "ar": "أقصى مدة بالثواني",
+              "en": "Time limit in seconds"
+            }
+          ],
+          "tags": [
+            "cors",
+            "origin"
+          ]
+        },
+        {
+          "id": "methods",
+          "category": "سلوك الخادم",
+          "category_en": "Server behaviour",
+          "command": "curl -s --max-time 15 -o /dev/null -D - -X OPTIONS https://{TARGET}/ | grep -iE '^(HTTP/|allow:)'",
+          "description_ar": "يسأل الخادم عن الطرق التي يقبلها. وجود TRACE أو PUT يستحق المراجعة.",
+          "description_en": "Asks which methods the server accepts. TRACE or PUT deserve a look.",
+          "flags": [
+            {
+              "flag": "-X OPTIONS",
+              "ar": "يسأل عن الطرق المسموحة",
+              "en": "Asks for the allowed methods"
+            },
+            {
+              "flag": "--max-time",
+              "ar": "أقصى مدة بالثواني",
+              "en": "Time limit in seconds"
+            }
+          ],
+          "tags": [
+            "methods",
+            "options"
+          ]
+        },
+        {
+          "id": "exposed-files",
+          "category": "ملفات مكشوفة",
+          "category_en": "Exposed files",
+          "command": "curl -s --max-time 30 -o /dev/null -w '%{http_code} %{url_effective}\\n' 'https://{TARGET}/{.git/HEAD,.svn/entries,.env,.DS_Store,.htaccess,web.config,backup.zip,phpinfo.php,server-status}'",
+          "description_ar": "يسأل عن ملفات يجب ألا تكون متاحة، ويعرض رمز الحالة لكل منها دون عرض محتواها. الرمز 200 يستحق المراجعة.",
+          "description_en": "Asks for files that should not be reachable and shows the status of each, not its content. A 200 deserves a look.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-w",
+              "ar": "ما يُطبع لكل عنوان: رمز الحالة ثم العنوان",
+              "en": "What is printed for each address: status, then address"
+            },
+            {
+              "flag": "-o /dev/null",
+              "ar": "لا يحفظ المحتوى ولا يعرضه",
+              "en": "Neither keeps nor shows the content"
+            }
+          ],
+          "tags": [
+            "git",
+            "env",
+            "exposed",
+            "ملفات"
+          ]
+        },
+        {
+          "id": "public-files",
+          "category": "ملفات مكشوفة",
+          "category_en": "Exposed files",
+          "command": "curl -s --max-time 30 -o /dev/null -w '%{http_code} %{url_effective}\\n' 'https://{TARGET}/{robots.txt,sitemap.xml,.well-known/security.txt,.well-known/change-password}'",
+          "description_ar": "يتحقق من الملفات العامة المعتادة، ومنها طريقة الإبلاغ عن الثغرات.",
+          "description_en": "Checks the usual public files, including how to report a vulnerability.",
+          "flags": [
+            {
+              "flag": "-w",
+              "ar": "ما يُطبع لكل عنوان: رمز الحالة ثم العنوان",
+              "en": "What is printed for each address: status, then address"
+            },
+            {
+              "flag": "-o /dev/null",
+              "ar": "لا يحفظ المحتوى ولا يعرضه",
+              "en": "Neither keeps nor shows the content"
+            }
+          ],
+          "tags": [
+            "robots",
+            "security.txt",
+            "sitemap"
+          ]
+        },
+        {
+          "id": "robots",
+          "category": "ملفات مكشوفة",
+          "category_en": "Exposed files",
+          "command": "curl -s --max-time 15 https://{TARGET}/robots.txt",
+          "description_ar": "يعرض ما يطلب الموقع من محركات البحث تجنبه.",
+          "description_en": "Shows what the site asks search engines to avoid.",
+          "flags": [
+            {
+              "flag": "--max-time",
+              "ar": "أقصى مدة بالثواني",
+              "en": "Time limit in seconds"
+            }
+          ],
+          "tags": [
+            "robots"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sslscan",
+      "name": "sslscan",
+      "icon": "TL",
+      "binary": "sslscan",
+      "package": "sslscan",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يعرض بروتوكولات TLS وخوارزميات التشفير التي يقبلها الخادم.",
+      "description_en": "Shows which TLS protocols and ciphers a server accepts.",
+      "commands": [
+        {
+          "id": "scan",
+          "category": "البروتوكولات والتشفير",
+          "category_en": "Protocols and ciphers",
+          "command": "sslscan --no-colour {TARGET}",
+          "description_ar": "يفحص البروتوكولات والتشفير والشهادة. يجب ألا يقبل الخادم SSLv3 أو TLSv1.0 أو TLSv1.1.",
+          "description_en": "Checks protocols, ciphers and the certificate. SSLv3, TLSv1.0 and TLSv1.1 should not be accepted.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "--no-colour",
+              "ar": "بلا ألوان",
+              "en": "No colours"
+            }
+          ],
+          "tags": [
+            "tls",
+            "ssl"
+          ]
+        },
+        {
+          "id": "protocols",
+          "category": "البروتوكولات والتشفير",
+          "category_en": "Protocols and ciphers",
+          "command": "sslscan --no-colour --no-ciphersuites --no-groups --no-check-certificate {TARGET}",
+          "description_ar": "فحص أسرع للبروتوكولات فقط.",
+          "description_en": "A quicker look at the protocols only.",
+          "flags": [
+            {
+              "flag": "--no-ciphersuites",
+              "ar": "يتخطى قائمة خوارزميات التشفير",
+              "en": "Skips the list of ciphers"
+            },
+            {
+              "flag": "--no-groups",
+              "ar": "يتخطى مجموعات تبادل المفاتيح",
+              "en": "Skips the key exchange groups"
+            }
+          ],
+          "tags": [
+            "tls",
+            "protocols"
+          ]
+        },
+        {
+          "id": "xml",
+          "category": "البروتوكولات والتشفير",
+          "category_en": "Protocols and ciphers",
+          "command": "sslscan --no-colour --xml=tls.xml {TARGET}",
+          "description_ar": "يحفظ النتيجة في ملف tls.xml للتقرير.",
+          "description_en": "Saves the result in tls.xml for a report.",
+          "flags": [
+            {
+              "flag": "--xml",
+              "ar": "ملف النتيجة",
+              "en": "The result file"
+            }
+          ],
+          "tags": [
+            "tls",
+            "xml",
+            "report"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "certificate",
+      "name": "Certificate",
+      "icon": "CR",
+      "binary": "openssl",
+      "package": "openssl",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "يقرأ شهادة الخادم بأداة openssl: لمن هي، ومن أصدرها، ومتى تنتهي.",
+      "description_en": "Reads a server's certificate with openssl: whose it is, who issued it, when it ends.",
+      "commands": [
+        {
+          "id": "read",
+          "category": "الشهادة",
+          "category_en": "Certificate",
+          "command": "openssl s_client -connect {TARGET}:443 -servername {TARGET} </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName",
+          "description_ar": "يعرض صاحب الشهادة ومصدرها وتاريخها وكل الأسماء التي تغطيها. قد تكشف الأسماء مواقع أخرى للجهة نفسها.",
+          "description_en": "Shows the owner, issuer, dates and every name it covers. The names may reveal other sites of the same owner.",
+          "common": true,
+          "flags": [
+            {
+              "flag": "-servername",
+              "ar": "اسم الموقع المطلوب (SNI)",
+              "en": "The site asked for (SNI)"
+            },
+            {
+              "flag": "-ext subjectAltName",
+              "ar": "الأسماء البديلة",
+              "en": "The alternative names"
+            }
+          ],
+          "tags": [
+            "certificate",
+            "san",
+            "شهادة"
+          ]
+        },
+        {
+          "id": "expiry",
+          "category": "الشهادة",
+          "category_en": "Certificate",
+          "command": "openssl s_client -connect {TARGET}:443 -servername {TARGET} </dev/null 2>/dev/null | openssl x509 -noout -enddate -checkend 2592000",
+          "description_ar": "يخبرك هل تنتهي الشهادة خلال ٣٠ يوماً.",
+          "description_en": "Tells whether the certificate ends within 30 days.",
+          "flags": [
+            {
+              "flag": "-checkend",
+              "ar": "المدة بالثواني: ٣٠ يوماً",
+              "en": "The period in seconds: 30 days"
+            }
+          ],
+          "tags": [
+            "certificate",
+            "expiry",
+            "انتهاء"
+          ]
+        },
+        {
+          "id": "chain",
+          "category": "الشهادة",
+          "category_en": "Certificate",
+          "command": "openssl s_client -connect {TARGET}:443 -servername {TARGET} -verify_return_error -brief </dev/null",
+          "description_ar": "يتحقق من سلسلة الشهادة كما يفعل المتصفح، ويعرض البروتوكول والتشفير المتفق عليهما.",
+          "description_en": "Verifies the chain as a browser does and shows the agreed protocol and cipher.",
+          "flags": [
+            {
+              "flag": "-verify_return_error",
+              "ar": "يتوقف عند خطأ في الشهادة",
+              "en": "Stops on a certificate error"
+            },
+            {
+              "flag": "-brief",
+              "ar": "ملخص الاتصال",
+              "en": "A summary of the connection"
+            }
+          ],
+          "tags": [
+            "certificate",
+            "chain"
+          ]
+        }
+      ]
+    }
+  ],
+  "recipes": [
+    {
+      "title": "مراجعة إعدادات موقع ويب",
+      "title_en": "Review a web site's configuration",
+      "group": "الاستطلاع والفحص",
+      "group_en": "Recon & scanning",
+      "description_ar": "من التحويل إلى https حتى الشهادة، بطلبات قراءة فقط.",
+      "description_en": "From the redirect to https to the certificate, with read requests only.",
+      "steps": [
+        {
+          "command": "curl -s --max-time 15 -o /dev/null -w '%{http_code} -> %{redirect_url}\\n' http://{TARGET}/",
+          "description_ar": "يتحقق من أن الاتصال غير المشفر يُحوَّل إلى https.",
+          "description_en": "Checks that a plain connection is sent to https."
+        },
+        {
+          "command": "curl -s --max-time 15 -o /dev/null -D - https://{TARGET}/ | grep -iE '^(strict-transport-security|content-security-policy|x-frame-options|x-content-type-options|referrer-policy|permissions-policy):'",
+          "description_ar": "يعرض ترويسات الحماية الموجودة فقط. أي ترويسة لا تظهر في النتيجة فهي ناقصة.",
+          "description_en": "Shows only the security headers that are present. One that is not in the result is missing."
+        },
+        {
+          "command": "curl -s --max-time 15 -o /dev/null -D - https://{TARGET}/ | grep -i '^set-cookie:'",
+          "description_ar": "يعرض الكوكيز التي يضعها الخادم. تأكد من وجود Secure وHttpOnly وSameSite لكوكيز الجلسة.",
+          "description_en": "Shows the cookies the server sets. Session cookies should have Secure, HttpOnly and SameSite."
+        },
+        {
+          "command": "curl -s --max-time 15 -o /dev/null -D - -H 'Origin: https://owl-check.invalid' https://{TARGET}/ | grep -i '^access-control-'",
+          "description_ar": "يرسل طلباً من موقع غريب ويعرض ما يسمح به الخادم. إذا أعاد العنوان الغريب مع allow-credentials: true فالإعداد خطر.",
+          "description_en": "Sends a request from an unknown site and shows what the server allows. If it returns that origin with allow-credentials: true, the setting is dangerous."
+        },
+        {
+          "command": "curl -s --max-time 30 -o /dev/null -w '%{http_code} %{url_effective}\\n' 'https://{TARGET}/{.git/HEAD,.svn/entries,.env,.DS_Store,.htaccess,web.config,backup.zip,phpinfo.php,server-status}'",
+          "description_ar": "يسأل عن ملفات يجب ألا تكون متاحة، ويعرض رمز الحالة لكل منها دون عرض محتواها. الرمز 200 يستحق المراجعة.",
+          "description_en": "Asks for files that should not be reachable and shows the status of each, not its content. A 200 deserves a look."
+        },
+        {
+          "command": "sslscan --no-colour {TARGET}",
+          "description_ar": "يفحص البروتوكولات والتشفير والشهادة. يجب ألا يقبل الخادم SSLv3 أو TLSv1.0 أو TLSv1.1.",
+          "description_en": "Checks protocols, ciphers and the certificate. SSLv3, TLSv1.0 and TLSv1.1 should not be accepted."
+        },
+        {
+          "command": "openssl s_client -connect {TARGET}:443 -servername {TARGET} </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName",
+          "description_ar": "يعرض صاحب الشهادة ومصدرها وتاريخها وكل الأسماء التي تغطيها. قد تكشف الأسماء مواقع أخرى للجهة نفسها.",
+          "description_en": "Shows the owner, issuer, dates and every name it covers. The names may reveal other sites of the same owner."
+        },
+        {
+          "command": "openssl s_client -connect {TARGET}:443 -servername {TARGET} </dev/null 2>/dev/null | openssl x509 -noout -enddate -checkend 2592000",
+          "description_ar": "يخبرك هل تنتهي الشهادة خلال ٣٠ يوماً.",
+          "description_en": "Tells whether the certificate ends within 30 days."
+        }
+      ]
+    }
+  ],
+  "parsers": [
+    {
+      "id": "curl-status",
+      "program": "curl",
+      "shows": "paths",
+      "lines": [
+        "^(?<status>[1-5]\\d{2}) (?<path>https?://\\S+)$"
+      ]
+    }
+  ]
+}

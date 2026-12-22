@@ -1,0 +1,51 @@
+{
+  "format": "owlroot-store",
+  "version": 1,
+  "serial": 1,
+  "generated": "2026-12-22",
+  "packs": [
+    {
+      "id": "nightroot.ad-recon",
+      "packVersion": "1.0.0",
+      "engine": 1,
+      "name": "استطلاع Active Directory",
+      "name_en": "Active Directory recon",
+      "description_ar": "يجمع معلومات مجال Active Directory بالقراءة فقط: وحدات التحكم، والمستخدمون، والمجموعات، وسياسة كلمات المرور، والثقات، وقوالب الشهادات. لا يخمّن كلمات مرور ولا يطلب تذاكر لكسرها. الهدف هو وحدة التحكم، واستبدل {DOMAIN} و{USER} قبل التشغيل.",
+      "description_en": "Collects information about an Active Directory domain by reading only: controllers, users, groups, password policy, trusts and certificate templates. It guesses no passwords and requests no tickets to crack. The target is the domain controller; replace {DOMAIN} and {USER} before running.",
+      "publisher": "NIGHT ROOT",
+      "contents": {
+        "tools": 7,
+        "commands": 19,
+        "recipes": 2,
+        "themes": 0,
+        "parsers": 2
+      },
+      "level": "beta",
+      "reviewed": "2026-12-22",
+      "sha256": "c45e625a11e7255fad11e263ce35b51e9319833bc71df36f793005062ed12b63",
+      "size": 26815
+    },
+    {
+      "id": "nightroot.web-config",
+      "packVersion": "1.0.0",
+      "engine": 1,
+      "name": "فحص إعدادات الويب",
+      "name_en": "Web configuration check",
+      "description_ar": "يراجع إعدادات خادم الويب الأمنية: الترويسات، والكوكيز، وإعادة التوجيه، وسياسة CORS، والملفات المكشوفة، وTLS، والشهادة. طلبات قراءة عادية بلا حمولات هجومية. اكتب الهدف اسماً أو عنواناً بلا https.",
+      "description_en": "Reviews a web server's security settings: headers, cookies, redirects, CORS, exposed files, TLS and the certificate. Ordinary read requests, no attack payloads. Write the target as a name or address without https.",
+      "publisher": "NIGHT ROOT",
+      "contents": {
+        "tools": 3,
+        "commands": 15,
+        "recipes": 1,
+        "themes": 0,
+        "parsers": 1
+      },
+      "level": "beta",
+      "reviewed": "2026-12-22",
+      "sha256": "6d276cbfdfd727bff956a73567e1ce6fd626c6dcd57f3a65333fde7b96cfbb3a",
+      "size": 21179
+    }
+  ],
+  "withdrawn": []
+}
