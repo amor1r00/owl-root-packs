@@ -1,5 +1,7 @@
-# A pack is known by its hash: Git must not change a byte.
+# A file is known by its hash: Git must not change a byte.
 *.owlpack -text
+*.owlx -text
 index.json -text
 index.json.sig -text
 store.json -text
+tools/* text eol=lf

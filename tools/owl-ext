@@ -1,0 +1,699 @@
+#!/usr/bin/env python3
+"""owl-ext: makes, checks, runs and packs extensions of OWL ROOT. It runs in Kali.
+
+  owl-ext new <folder> [--lang python|lua|cpp] [--id you.name] [--name "..."] [--name-ar "..."] [--publisher "..."]
+  owl-ext check [folder | file.owlx]     says what is wrong, where, and what is expected
+  owl-ext run <command> [text | file]    runs a command in the real box; - reads the text from input
+  owl-ext parse <parser> <file> [--line "the command"]
+  owl-ext test                           runs the cases in tests/*.json
+  owl-ext pack [-o file.owlx]            writes the file users install
+  owl-ext guide [--ar]                   the whole guide
+  owl-ext copy <file>                    writes this program, with all it needs, to a file
+
+--folder PATH works on another folder than this one. For run, parse and test: --messages shows
+every message, --deny PERMISSION runs as if the user took it back, --ar answers in Arabic.
+
+An extension is judged here by the rules of the app, and runs in the same box: no network, no
+files of yours, 256 MB. Exit code: 0 good, 1 something is wrong, 2 the command was not understood.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import select
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+PARTS = {}  # the app fills this in; in the project's own folder the files are read from there
+HOME = os.path.expanduser("~/owl-extensions")
+MOST, FILES = 12 << 20, 200
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z")
+RUNTIME = {"python": ["/usr/bin/python3", "-E", "-s", "-u", "-B"], "lua": ["/usr/bin/lua5.4"]}
+LOADER = "import sys;n=int(sys.stdin.buffer.readline());exec(compile(sys.stdin.buffer.read(n),'box','exec'))"
+HIDDEN = re.compile("[\x00-\x1f\x7f-\x9f\xad\u200b-\u200d\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+class Stop(Exception):
+    """Ends the command with a sentence."""
+
+
+def part(name):
+    if name in PARTS:
+        return PARTS[name]
+    sdk = os.path.dirname(os.path.abspath(__file__))
+    place = {"box.py": "../src-tauri/crates/owl-ext/src/box.py", "schema.json": "../schemas/extension.v1.schema.json"}.get(name, name)
+    with open(os.path.join(sdk, place), encoding="utf-8") as f:
+        return f.read()
+
+
+# ---- the rules ----
+def kind(v):
+    return "null" if v is None else {bool: "boolean", int: "integer", float: "number", str: "string", list: "array", dict: "object"}[type(v)]
+
+
+def against(schema, value):
+    """What src/lib/packs/schemaCheck.ts does, for the words this schema uses."""
+    found = []
+
+    def visit(s, v, at):
+        if "$ref" in s:
+            visit(schema["$defs"][s["$ref"].rsplit("/", 1)[1]], v, at)
+        hint = f" Expected: {s['description']}" if s.get("description") else ""
+        bad = lambda why: found.append(f"{at or '/'}: {why}.{hint}")
+        t = kind(v)
+        if s.get("type", t) != t:
+            return bad(f"expected {s['type']}, found {t}")
+        if "const" in s and (s["const"] != v or kind(s["const"]) != t):
+            bad(f"must be {json.dumps(s['const'])}")
+        if "enum" in s and v not in s["enum"]:
+            bad(f"must be one of {', '.join(map(str, s['enum']))}")
+        if t == "string":
+            if len(v) < s.get("minLength", 0):
+                return bad("is empty")
+            if len(v) > s.get("maxLength", len(v)):
+                bad(f"is longer than {s['maxLength']} characters")
+            pattern = s.get("pattern", "").replace("\\d", "[0-9]")
+            if pattern and not re.search(re.sub(r"\$$", r"\\Z", pattern), v):
+                bad("has characters or a form that is not accepted")
+        if t == "object":
+            for key in s.get("required", []):
+                if key not in v:
+                    bad(f'"{key}" is missing')
+            for key, x in v.items():
+                more = s.get("additionalProperties", True)
+                if key in s.get("properties", {}):
+                    visit(s["properties"][key], x, f"{at}/{key}")
+                elif more is False:
+                    bad(f'"{key}" is not a known field')
+                elif more is not True:
+                    visit(more, x, f"{at}/{key}")
+        if t == "array":
+            if not s.get("minItems", 0) <= len(v) <= s.get("maxItems", len(v)):
+                bad(f"has {len(v)} items")
+            for i, x in enumerate(v):
+                visit(s.get("items", {}), x, f"{at}/{i}")
+
+    visit(schema, value, "")
+    return found
+
+
+def problems(text):
+    """Everything wrong with a packed extension, as sentences its author can act on."""
+    if len(text.encode()) > MOST:
+        return ["The packed file is larger than 12 MiB."]
+    try:
+        x = json.loads(text)
+    except ValueError as e:
+        return [f"This is not a .owlx file: {e}."]
+    found = against(json.loads(part("schema.json")), x)
+    if found:
+        return found
+    m, files = x["manifest"], x["files"]
+    parsers, commands, main = m["contributes"].get("parsers", []), m["contributes"].get("commands", []), m["runtime"]["main"]
+    if not 1 <= len(files) <= FILES:
+        found.append(f"files: an extension holds 1 to {FILES} files, this one {len(files)}.")
+    for n in files:
+        pieces = n.split("/")
+        if len(pieces) > 8 or not all(map(NAME.match, pieces)):
+            found.append(f"files: the name {n!r} is not accepted. Use English letters, digits, _ . - and no spaces.")
+        if any(other.startswith(n + "/") for other in files):
+            found.append(f"files: {n} is both a file and a folder.")
+    if not parsers and not commands:
+        found.append("/manifest/contributes: add at least one command or parser; nothing can start the extension now.")
+    for what, items in (("parsers", parsers), ("commands", commands)):
+        ids = [i["id"] for i in items]
+        found += [f'/manifest/contributes/{what}: the id "{i}" is used twice.' for i in sorted({i for i in ids if ids.count(i) > 1})]
+    if parsers and "output.read" not in m["permissions"]:
+        found.append('/manifest/permissions: a parser reads output, so add "output.read".')
+    if len(set(m["permissions"])) != len(m["permissions"]):
+        found.append("/manifest/permissions: one of them is repeated.")
+    try:
+        body = {n: base64.b64decode(b, validate=True) for n, b in files.items()}
+    except ValueError:
+        return found + ["files: one of them is not base64."]
+    if main not in body:
+        found.append(f"/manifest/runtime/main: there is no file {main}." + (" Build it first: make" if m["runtime"]["type"] == "binary" else ""))
+        return found
+    elf = len(body[main]) > 20 and body[main].startswith(b"\x7fELF\x02\x01") and body[main][18:20] == b"\x3e\0"
+    if m["runtime"]["type"] == "binary" and not elf:
+        found.append(f"/manifest/runtime/main: {main} is not a Linux x86-64 program.")
+    if m["runtime"]["type"] != "binary" and elf:
+        found.append(f'/manifest/runtime/type: {main} is a compiled program, so the type is "binary".')
+    return found
+
+
+def inside(folder):
+    """The files of an extension: {name: path}. Tests, hidden files and this program stay out."""
+    out = {}
+
+    def walk(at):
+        with os.scandir(os.path.join(folder, at)) as entries:
+            for e in sorted(entries, key=lambda e: e.name):
+                name = at + e.name
+                if e.name.startswith(".") or e.name in ("__pycache__", "node_modules") or e.name.endswith((".owlx", ".o", ".pyc")) or name in ("owl.json", "owl-ext", "tests", "GUIDE.md"):
+                    continue
+                if e.is_symlink():
+                    raise Stop(f"{name} is a link. Links are not followed: put the file itself in the folder.")
+                if e.is_dir():
+                    walk(name + "/")
+                elif e.is_file():
+                    out[name] = e.path
+                    if len(out) > FILES:
+                        raise Stop(f"The folder holds more than {FILES} files. Is it the extension's own folder?")
+
+    walk("")
+    if sum(os.path.getsize(p) for p in out.values()) > MOST:
+        raise Stop("The files are larger than 12 MiB.")
+    return out
+
+
+def packed(folder):
+    try:
+        with open(os.path.join(folder, "owl.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+    except FileNotFoundError:
+        raise Stop(f"There is no owl.json in {folder}. Start with: owl-ext new <folder>")
+    except ValueError as e:
+        raise Stop(f"owl.json: {e}.")
+    files = {}
+    for name, path in inside(folder).items():
+        with open(path, "rb") as f:
+            files[name] = base64.b64encode(f.read()).decode()
+    return json.dumps({"format": "owlroot-extension", "version": 1, "manifest": manifest, "files": files}, ensure_ascii=False)
+
+
+def good(folder):
+    text = packed(folder)
+    wrong = problems(text)
+    if wrong:
+        raise Stop("\n".join(wrong))
+    return text
+
+
+# ---- what an extension answers: src-tauri/crates/owl-ext/src/answer.rs says the same ----
+ROWS = {
+    "hosts": (["host"], []), "ports": (["port"], ["host", "proto", "service", "version", "state"]), "paths": (["path"], ["status", "size", "note"]),
+    "creds": (["login", "password"], ["service", "host"]), "cracked": (["plain"], ["hash", "user"]),
+}
+text_like = lambda v: isinstance(v, str)
+cell_like = lambda v: v is None or isinstance(v, (str, int, float))
+
+
+def wrong_view(answer, suggest):
+    v = answer.get("view") if isinstance(answer, dict) else None
+    if not isinstance(v, dict):
+        return 'a command answers {"view": {...}}'
+    if not text_like(v.get("title", "")):
+        return "view.title is not a text"
+    blocks, commands = v.get("blocks", []), v.get("commands", [])
+    if not isinstance(blocks, list) or len(blocks) > 50:
+        return "view.blocks is a list of at most 50"
+    rows = size = 0
+    for i, b in enumerate(blocks):
+        at, t = f"view.blocks[{i}]", b.get("type") if isinstance(b, dict) else None
+        if t in ("text", "note"):
+            if not text_like(b.get("text")):
+                return f"{at}.text is not a text"
+            size += min(len(b["text"]), 200_000 if t == "text" else 1_000)
+        elif t == "table":
+            c, r = b.get("columns"), b.get("rows")
+            if not isinstance(c, list) or not 1 <= len(c) <= 20 or not all(map(text_like, c)):
+                return f"{at}.columns is a list of 1 to 20 texts"
+            if not isinstance(r, list) or not all(isinstance(x, list) and all(map(cell_like, x)) for x in r):
+                return f"{at}.rows is a list of lists of texts or numbers"
+            if any(len(x) != len(c) for x in r):
+                return f"{at}: every row needs {len(c)} cells, as many as the columns"
+            rows += len(r)
+            size += sum(min(len(str(x)), 4_000) + 1 for y in r for x in y)
+        elif t == "details":
+            items = b.get("items")
+            if not isinstance(items, list) or not all(isinstance(x, dict) and text_like(x.get("label")) and cell_like(x.get("value")) and x.get("value") is not None for x in items):
+                return f"{at}.items is a list of {{label, value}}"
+            rows += len(items)
+            size += sum(min(len(str(x["value"])), 4_000) + 1 for x in items)
+        else:
+            return f"{at}.type is text, note, table or details"
+    if rows > 10_000 or size > 4 << 20:
+        return "the answer is too large: at most 10,000 rows and 4 MiB together"
+    if not isinstance(commands, list) or len(commands) > 20:
+        return "view.commands is a list of at most 20"
+    if commands and not suggest:
+        return "it offers commands, which needs the permission terminal.suggest"
+    for c in commands:
+        line = c.get("command") if isinstance(c, dict) else None
+        if not text_like(line) or not text_like(c.get("label", "")) or not line.strip() or len(line) > 4_000 or HIDDEN.search(line) or re.search("[\u200e\u200f]", line):
+            return "a suggested command is one plain line of at most 4000 characters"
+    return None
+
+
+def wrong_rows(answer, shows):
+    rows = answer.get("rows") if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or len(rows) > 10_000 or not all(isinstance(r, dict) for r in rows):
+        return 'a parser answers {"rows": [{...}]}, at most 10,000'
+    needs, may = ROWS[shows]
+    for i, r in enumerate(rows):
+        for k, v in r.items():
+            if k not in needs + may:
+                return f'rows[{i}]: "{k}" is not one of {", ".join(needs + may)}, which is what {shows} holds'
+            if not cell_like(v) or isinstance(v, bool):
+                return f"rows[{i}].{k} is not a text or a number"
+        for k in needs:
+            if r.get(k) is None:
+                return f'rows[{i}]: "{k}" is missing'
+    return None
+
+
+# ---- running in the box ----
+class Running:
+    """One extension in its box, spoken to as the app does (host.rs)."""
+
+    def __init__(self, text, lang="en", deny=(), show=False):
+        self.m = json.loads(text)["manifest"]
+        self.granted = [p for p in self.m["permissions"] if p not in deny]
+        self.kept, self.n, self.show = {}, 0, show
+        rt = self.m["runtime"]
+        argv = RUNTIME[rt["type"]] + [rt["main"]] if rt["type"] in RUNTIME else ["./" + rt["main"]]
+        body, box = text.encode(), part("box.py").encode()
+        head = {"size": len(body), "sha256": hashlib.sha256(body).hexdigest(), "argv": argv, "memory": 256, "tasks": 32}
+        self.p = subprocess.Popen(["/usr/bin/python3", "-I", "-S", "-u", "-c", LOADER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.lines = queue.Queue()
+        threading.Thread(target=self.listen, daemon=True).start()
+        try:
+            self.p.stdin.write(b"%d\n" % len(box) + box + json.dumps(head).encode() + b"\n" + body)
+            self.p.stdin.flush()
+        except BrokenPipeError:
+            pass
+        hello = json.loads(self.line(60) or "{}")
+        if hello.get("box") != "ready":
+            why = hello.get("why", "box")
+            raise Stop({
+                "bubblewrap": "Kali lacks bubblewrap, which the box is made of: sudo apt install bubblewrap", "root": "Extensions do not run as root.",
+                "runtime": "Lua is not installed: sudo apt install lua5.4", "system": "The box needs an x86-64 processor.",
+            }.get(why, f"The box did not start ({why})."))
+        self.ask("initialize", {"engine": 1, "id": self.m["id"], "lang": lang, "permissions": self.granted}, 15)
+
+    def listen(self):
+        for line in iter(lambda: self.p.stdout.readline((8 << 20) + 1), b""):
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def line(self, most):
+        try:
+            got = self.lines.get(timeout=max(0, most))
+        except queue.Empty:
+            raise Stop(f"No answer in the {round(self.most)} seconds the app allows.") from None
+        return got
+
+    most = 60
+
+    def send(self, message):
+        text = json.dumps(message, ensure_ascii=False)
+        if self.show:
+            print("\033[2m→ " + text[:2000] + "\033[0m", file=sys.stderr)
+        try:
+            self.p.stdin.write(text.encode() + b"\n")
+            self.p.stdin.flush()
+        except BrokenPipeError:
+            pass  # the wait below says that it ended
+
+    def ask(self, method, params, most):
+        self.n += 1
+        self.most, end = most, time.monotonic() + most
+        self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        while True:
+            line = self.line(end - time.monotonic())
+            if line is None:
+                raise Stop("The extension ended before it answered. What it wrote is above.")
+            if self.show:
+                print("\033[2m← " + line.decode("utf-8", "replace").rstrip()[:2000] + "\033[0m", file=sys.stderr)
+            try:
+                m = json.loads(line)
+                assert isinstance(m, dict)
+            except (ValueError, AssertionError):
+                print(f"note: a line that is not a message was ignored: {line[:200]!r}", file=sys.stderr)
+                continue
+            if "method" in m:
+                self.serve(m)
+            elif m.get("id") == self.n:
+                if "error" in m:
+                    raise Refused(str(m["error"].get("message", "")), m["error"].get("code"))
+                return m.get("result")
+
+    def serve(self, m):
+        p, out = m.get("params") or {}, {"jsonrpc": "2.0", "id": m.get("id")}
+        why = None
+        if m["method"] not in ("storage.get", "storage.set"):
+            why = "ext_method"
+        elif "storage" not in self.granted:
+            why = "permission"
+        elif m["method"] == "storage.get":
+            out["result"] = {"value": self.kept.get(p.get("key"))}
+        else:
+            self.kept[p["key"]] = p.get("value")
+            out["result"] = None
+            if len(json.dumps(self.kept, ensure_ascii=False).encode()) > 1 << 20:
+                why = "storage_full"
+        if why:
+            out.pop("result", None)
+            out["error"] = {"code": -32000, "message": why}
+        self.send(out)
+
+    def command(self, id, text=None, path=None):
+        c = next((c for c in self.m["contributes"].get("commands", []) if c["id"] == id), None)
+        if not c:
+            raise Stop(f"There is no command {id}. There is: " + (", ".join(c["id"] for c in self.m["contributes"].get("commands", [])) or "none"))
+        params = {"command": id}
+        if c["input"] == "text":
+            params["text"] = text or ""
+        elif c["input"] == "file":
+            if not path:
+                raise Stop(f"The command {id} takes a file: give its path.")
+            with open(path, "rb") as f:
+                data = f.read()
+            if len(data) > 4 << 20:
+                raise Stop("The app gives an extension files of at most 4 MiB.")
+            params["file"] = {"name": os.path.basename(path), "data": base64.b64encode(data).decode()}
+        got = self.ask("command.run", params, 60)
+        wrong = wrong_view(got, "terminal.suggest" in self.granted)
+        if wrong:
+            raise Stop(f"The app would refuse this answer: {wrong}.")
+        return got["view"]
+
+    def parse(self, id, line, output):
+        p = next((p for p in self.m["contributes"].get("parsers", []) if p["id"] == id), None)
+        if not p:
+            raise Stop(f"There is no parser {id}.")
+        if "output.read" not in self.granted:
+            raise Stop("Without the permission output.read the app gives it nothing to read.")
+        got = self.ask("parser.run", {"parser": id, "command": line or p["program"], "output": output}, 10)
+        wrong = wrong_rows(got, p["shows"])
+        if wrong:
+            raise Stop(f"The app would refuse this answer: {wrong}.")
+        return got["rows"]
+
+    def end(self):
+        self.p.kill()
+        self.p.wait()
+
+
+class Refused(Exception):
+    """The extension's own answer to a request it cannot do."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+# ---- a view in the terminal ----
+def width(s):
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def grid(rows):
+    rows = [["" if c is None else str(c).replace("\n", " ") for c in r] for r in rows]
+    wide = [min(60, max(width(r[i]) for r in rows)) for i in range(len(rows[0]))]
+    return "\n".join("  ".join(c + " " * (w - width(c)) for c, w in zip(r, wide)).rstrip() for r in rows)
+
+
+def drawn(v):
+    out = [v["title"], ""] if v.get("title") else []
+    for b in v.get("blocks", []):
+        if b["type"] == "table":
+            out.append(grid([b["columns"], ["-" * width(c) for c in b["columns"]], *b["rows"]]))
+        elif b["type"] == "details":
+            out.append(grid([[i["label"] + ":", i["value"]] for i in b["items"]]) if b["items"] else "")
+        else:
+            out.append(b["text"])
+        out.append("")
+    out += [f"offers: {c['command']}   ({c.get('label', '')})" for c in v.get("commands", [])]
+    return "\n".join(out).rstrip()
+
+
+# ---- what the user types ----
+def new(a):
+    folder = os.path.abspath(os.path.expanduser(a.folder))
+    slug = re.sub(r"[^a-z0-9]+", "-", os.path.basename(folder).lower()).strip("-")[:40]
+    id = a.id or f"me.{slug or 'extension'}"
+    if os.path.exists(folder) and os.listdir(folder):
+        raise Stop(f"{folder} is not empty.")
+    lang = {"c++": "cpp"}.get(a.lang, a.lang)
+    title = a.name or os.path.basename(folder)
+    main = {"python": "main.py", "lua": "main.lua", "cpp": "bin/main"}[lang]
+    manifest = {
+        "id": id, "version": "0.1.0", "engine": 1, "publisher": a.publisher or id.split(".")[0],
+        "name": {"ar": a.name_ar or title, "en": title},
+        "description": {"ar": "يحصي كلمات النص. اكتب هنا ما تفعله إضافتك.", "en": "Counts the words of a text. Say here what your extension does."},
+        "runtime": {"type": "binary" if lang == "cpp" else lang, "main": main},
+        "permissions": [],
+        "contributes": {"commands": [{"id": "count", "title": {"ar": "احصِ الكلمات", "en": "Count words"}, "input": "text"}]},
+    }
+    library = {"python": "owl.py", "lua": "owl.lua", "cpp": "owl.hpp"}[lang]
+    source = {"python": ["main.py"], "lua": ["main.lua"], "cpp": ["main.cpp", "Makefile"]}[lang]
+    files = {
+        "owl.json": json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", library: part(f"{lang}/{library}"),
+        "tests/count.json": part("templates/tests.json"), "GUIDE.md": part("guide.ar.md" if a.ar else "guide.en.md"), "owl-ext": itself(),
+        ".gitignore": "*.owlx\n" + ("bin/\n" if lang == "cpp" else ""), **{n: part(f"templates/{lang}/{n}") for n in source},
+    }
+    # The answers a person typed are judged before anything is written.
+    probe = {**manifest, "runtime": {"type": "lua", "main": "x"}}
+    wrong = problems(json.dumps({"format": "owlroot-extension", "version": 1, "manifest": probe, "files": {"x": ""}}))
+    if wrong:
+        raise Stop("\n".join(wrong))
+    for name, body in files.items():
+        path = os.path.join(folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+    os.chmod(os.path.join(folder, "owl-ext"), 0o755)
+    first = os.path.join(folder, source[0])
+    if a.json:
+        return print(json.dumps({"folder": folder, "main": first}))
+    print(f"Made {folder}\n\n  cd {folder}" + ("\n  make" if lang == "cpp" else "") + "\n  ./owl-ext test\n  ./owl-ext run count 'some words'\n\nEdit " + source[0] + " and owl.json. GUIDE.md explains the rest.")
+
+
+def itself():
+    """The text of this program, to put in a new project."""
+    if "SELF" in globals():  # started by the app, which puts a line of its own before the text
+        return SELF.decode().split("\n", 1)[1]  # noqa: F821
+    with open(os.path.abspath(__file__), encoding="utf-8") as f:
+        text = f.read()
+    if PARTS:
+        return text
+    # From the project's own folder: the parts go in, as the app does it (kit.rs).
+    names = ["box.py", "schema.json", "python/owl.py", "lua/owl.lua", "cpp/owl.hpp", "guide.ar.md", "guide.en.md", "templates/tests.json",
+             "templates/python/main.py", "templates/lua/main.lua", "templates/cpp/main.cpp", "templates/cpp/Makefile"]
+    return text.replace(MARK, "PARTS.update(json.loads(" + json.dumps(json.dumps({n: part(n) for n in names}, ensure_ascii=False), ensure_ascii=False) + "))\n" + MARK, 1)
+
+
+def copy(a):
+    with open(a.what, "w", encoding="utf-8") as f:
+        f.write(itself())
+    os.chmod(a.what, 0o755)
+
+
+def check(a):
+    if a.what and os.path.isfile(a.what):
+        with open(a.what, encoding="utf-8") as f:
+            text, name = f.read(), a.what
+    else:
+        name = a.what or a.folder
+        text = packed(name)
+    wrong = problems(text)
+    if wrong:
+        raise Stop("\n".join(wrong))
+    m = json.loads(text)["manifest"]
+    print(f"{m['id']} {m['version']} follows the rules.")
+
+
+def pack(a):
+    text = good(a.folder)
+    m = json.loads(text)["manifest"]
+    out = a.out or os.path.join(os.path.abspath(a.folder), f"{m['id']}-{m['version']}.owlx")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(text)
+    size, sha = len(text.encode()), hashlib.sha256(text.encode()).hexdigest()
+    print(json.dumps({"path": os.path.abspath(out), "size": size, "sha256": sha}) if a.json else f"{out}\n{max(1, size // 1024)} KB, sha256 {sha}")
+
+
+def run(a):
+    x = Running(good(a.folder), "ar" if a.ar else "en", a.deny, a.messages)
+    try:
+        text = sys.stdin.read() if a.input == "-" else a.input
+        v = x.command(a.command, text, a.input)
+    finally:
+        x.end()
+    print(json.dumps(v, ensure_ascii=False, indent=2) if a.json else drawn(v))
+
+
+def parse(a):
+    with open(a.file, encoding="utf-8", errors="replace") as f:
+        output = f.read()
+    x = Running(good(a.folder), "ar" if a.ar else "en", a.deny, a.messages)
+    try:
+        rows = x.parse(a.parser, a.line, output)
+    finally:
+        x.end()
+    names = list(dict.fromkeys(k for r in rows for k in r))
+    print(json.dumps(rows, ensure_ascii=False, indent=2) if a.json else grid([names, *[[r.get(k) for k in names] for r in rows]]) if rows else "no rows")
+
+
+def test(a):
+    text, folder = good(a.folder), os.path.join(a.folder, "tests")
+    names = sorted(n for n in os.listdir(folder) if n.endswith(".json")) if os.path.isdir(folder) else []
+    if not names:
+        raise Stop("There are no cases: put them in tests/*.json (GUIDE.md shows how).")
+    bad = total = 0
+    for n in names:
+        with open(os.path.join(folder, n), encoding="utf-8") as f:
+            try:
+                cases = json.load(f)
+            except ValueError as e:
+                raise Stop(f"tests/{n}: {e}.")
+        for i, c in enumerate(cases):
+            total += 1
+            why = one(text, c, folder, a.messages)
+            bad += bool(why)
+            print(f"{'FAIL' if why else 'ok  '}  {n}  {c.get('name', i + 1)}" + (f"\n      {why}" if why else ""))
+    print(f"\n{total - bad} passed, {bad} failed")
+    if bad:
+        sys.exit(1)
+
+
+def one(text, c, folder, show):
+    """Runs one case in a box of its own. Returns why it failed, or None."""
+    known = {"name", "command", "text", "file", "parser", "line", "output", "output_file", "lang", "deny", "expect", "rows", "refuses"}
+    if set(c) - known or ("command" in c) == ("parser" in c):
+        return f"a case has command or parser, and only these fields: {', '.join(sorted(known))}"
+    x = None
+    try:
+        x = Running(text, c.get("lang", "en"), c.get("deny", []), show)
+        if "command" in c:
+            shown = drawn(x.command(c["command"], c.get("text"), os.path.join(folder, c["file"]) if "file" in c else None))
+            got = None
+        else:
+            output = c.get("output", "")
+            if "output_file" in c:
+                with open(os.path.join(folder, c["output_file"]), encoding="utf-8", errors="replace") as f:
+                    output = f.read()
+            got = [{k: str(v) for k, v in r.items() if v is not None} for r in x.parse(c["parser"], c.get("line"), output)]
+            shown = json.dumps(got, ensure_ascii=False)
+    except Refused as e:
+        if "refuses" in c and e.code == 1 and c["refuses"] in str(e):
+            return None
+        return f"it answered with an error: {e}"
+    except (Stop, OSError) as e:
+        return str(e)
+    finally:
+        if x:
+            x.end()
+    if "refuses" in c:
+        return "it should have refused, and answered:\n" + shown
+    want = c.get("expect", [])
+    missing = [w for w in ([want] if isinstance(want, str) else want) if w not in shown]
+    if missing:
+        return f"{missing[0]!r} is not in the answer:\n{shown}"
+    if "rows" in c and got != [{k: str(v) for k, v in r.items()} for r in c["rows"]]:
+        return f"the rows are {shown}"
+    return None
+
+
+# ---- for the app ----
+def projects(a):
+    """The extensions being written in the usual place."""
+    out = []
+    for n in sorted(os.listdir(HOME)) if os.path.isdir(HOME) else []:
+        if os.path.isfile(os.path.join(HOME, n, "owl.json")):
+            out.append(os.path.join(HOME, n))
+    print(json.dumps({"home": HOME, "folders": out[:100]}))
+
+
+def watch(a):
+    """Prints the packed extension, or what is wrong with it, now and after every change, until
+    the input is closed."""
+    folder, last, seen = os.path.abspath(os.path.expanduser(a.what)), None, None
+    say = lambda **m: print(json.dumps(m, ensure_ascii=False), flush=True)
+
+    def stamp():
+        try:
+            places = {"owl.json": os.path.join(folder, "owl.json"), **inside(folder)}
+            return {n: (s.st_mtime_ns, s.st_size) for n, p in places.items() if (s := os.stat(p))}
+        except Stop as e:
+            return str(e)
+        except OSError:
+            return "gone"
+
+    while True:
+        now = stamp()
+        # An editor may write in steps: a change counts once it has stood still for one look.
+        if now != last and (now == seen or last is None):
+            if last is None and not os.path.isfile(os.path.join(folder, "owl.json")):
+                return say(folder=folder, missing=True)
+            last = now
+            try:
+                text = packed(folder)
+                wrong = problems(text)
+            except (Stop, OSError) as e:
+                wrong = str(e).split("\n")
+            say(folder=folder, problems=wrong) if wrong else say(folder=folder, package=text)
+        seen = now
+        if select.select([sys.stdin], [], [], 0.4)[0] and not sys.stdin.buffer.read1(1):
+            return
+
+
+def main():
+    p = argparse.ArgumentParser(prog="owl-ext", usage=__doc__, add_help=False)
+    p.add_argument("-h", "--help", action="store_true")
+    sub = p.add_subparsers(dest="do")
+    shared = argparse.ArgumentParser(add_help=False, usage=__doc__)
+    shared.add_argument("--folder", default=".")
+    shared.add_argument("--json", action="store_true")
+    shared.add_argument("--ar", action="store_true")
+    shared.add_argument("--messages", action="store_true")
+    shared.add_argument("--deny", action="append", default=[], choices=["output.read", "terminal.suggest", "storage"])
+    add = lambda name, f: (lambda s: (s.set_defaults(f=f), s)[1])(sub.add_parser(name, parents=[shared], add_help=False, usage=__doc__))
+    s = add("new", new)
+    s.add_argument("folder")
+    s.add_argument("--lang", default="python", choices=["python", "lua", "cpp", "c++"])
+    for n in ("--id", "--name", "--name-ar", "--publisher"):
+        s.add_argument(n)
+    add("check", check).add_argument("what", nargs="?")
+    s = add("pack", pack)
+    s.add_argument("-o", "--out")
+    s = add("run", run)
+    s.add_argument("command")
+    s.add_argument("input", nargs="?")
+    s = add("parse", parse)
+    s.add_argument("parser")
+    s.add_argument("file")
+    s.add_argument("--line")
+    add("test", test)
+    add("guide", lambda a: print(part("guide.ar.md" if a.ar else "guide.en.md")))
+    add("copy", copy).add_argument("what")
+    add("projects", projects)
+    add("watch", watch).add_argument("what")
+    a = p.parse_args()
+    if a.help or not a.do:
+        return print(__doc__)
+    try:
+        a.f(a)
+    except Refused as e:
+        print(f"The extension answered with an error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except (Stop, OSError) as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+MARK = "# ---- start ----\n"
+PARTS.update(json.loads("{\"box.py\": \"# Starts one extension inside its box, in Kali (docs/adr/0009). Runs with the system's Python,\\n# sent by the app each time, so nothing of it is kept in Kali.\\n#\\n# Input: one line of JSON ({\\\"size\\\", \\\"sha256\\\", \\\"argv\\\", \\\"memory\\\", \\\"tasks\\\"}), then the package.\\n# It is compared with its hash and given to the box from memory: there is no copy on the disk\\n# that something could change between the check and the run. Then one line is printed, either\\n# {\\\"box\\\": \\\"ready\\\", \\\"pid\\\", \\\"limits\\\"} or {\\\"box\\\": \\\"refused\\\", \\\"why\\\"}, and this process becomes\\n# the box: input and output are the extension's from there on.\\n#\\n# Three layers, each needed: namespaces (no network, no files of the user, no other programs),\\n# a filter of system calls (the namespaces leave WSL's link to Windows open), and limits.\\nimport base64, binascii, hashlib, json, os, platform, struct, sys\\n\\nPACKAGE_MOST = 12 << 20\\n\\n# Calls no extension needs, by their x86-64 numbers. They would reach parts of the kernel that\\n# namespaces do not cover, or change the box itself.\\nDENIED = [\\n    101, 310, 311,              # ptrace, process_vm_readv, process_vm_writev\\n    321, 298, 323,              # bpf, perf_event_open, userfaultfd\\n    425, 426, 427,              # io_uring\\n    248, 249, 250,              # add_key, request_key, keyctl\\n    155, 161, 165, 166, 272, 308,   # pivot_root, chroot, mount, umount2, unshare, setns\\n    428, 429, 430, 431, 432, 433, 442,  # the newer ways to mount\\n    303, 304,                   # name_to_handle_at, open_by_handle_at\\n    175, 176, 313, 246, 320,    # kernel modules and kexec\\n    167, 168, 169, 163, 170, 171, 172, 173, 164, 227, 159, 305,  # swap, reboot, names, ports, clocks\\n    103, 134, 135, 179, 180, 156, 212,  # syslog, old and unused\\n]\\n\\n\\ndef seccomp():\\n    \\\"\\\"\\\"Allows only connections inside the box (unix sockets), and none of DENIED.\\\"\\\"\\\"\\n    if platform.machine() != \\\"x86_64\\\" or sys.byteorder != \\\"little\\\":\\n        refuse(\\\"system\\\")\\n    ld, jeq, jge, ret = 0x20, 0x15, 0x35, 0x06\\n    allow, deny, kill = 0x7FFF0000, 0x00050001, 0x80000000\\n    op = lambda code, yes, no, k: struct.pack(\\\"HBBI\\\", code, yes, no, k)\\n    out = [op(ld, 0, 0, 4), op(jeq, 1, 0, 0xC000003E), op(ret, 0, 0, kill)]  # another architecture\\n    out += [op(ld, 0, 0, 0), op(jge, 0, 1, 0x40000000), op(ret, 0, 0, deny)]  # its 32-bit twin\\n    for nr in DENIED:\\n        out += [op(jeq, 0, 1, nr), op(ret, 0, 0, deny)]\\n    # socket and socketpair: the family is the first argument.\\n    for nr in (41, 53):\\n        out += [op(jeq, 0, 4, nr), op(ld, 0, 0, 16), op(jeq, 1, 0, 1), op(ret, 0, 0, deny), op(ret, 0, 0, allow)]\\n    # ioctl TIOCSTI and TIOCLINUX type into the terminal the app was started from.\\n    out += [op(jeq, 0, 5, 16), op(ld, 0, 0, 24), op(jeq, 1, 0, 0x5412), op(jeq, 0, 1, 0x541C), op(ret, 0, 0, deny), op(ret, 0, 0, allow)]\\n    out += [op(ret, 0, 0, allow)]\\n    return b\\\"\\\".join(out)\\n\\n\\ndef say(**what):\\n    sys.stdout.write(json.dumps(what) + \\\"\\\\n\\\")\\n    sys.stdout.flush()\\n\\n\\ndef refuse(why):\\n    say(box=\\\"refused\\\", why=why)\\n    os._exit(3)\\n\\n\\ndef given(data):\\n    \\\"\\\"\\\"A file descriptor the box can read `data` from, without a file.\\\"\\\"\\\"\\n    fd = os.memfd_create(\\\"owl\\\", 0)\\n    with os.fdopen(os.dup(fd), \\\"wb\\\") as f:\\n        f.write(data)\\n    os.lseek(fd, 0, os.SEEK_SET)\\n    os.set_inheritable(fd, True)\\n    return fd\\n\\n\\ndef find(name):\\n    for folder in (\\\"/usr/bin\\\", \\\"/bin\\\"):\\n        if os.access(f\\\"{folder}/{name}\\\", os.X_OK):\\n            return f\\\"{folder}/{name}\\\"\\n    return None\\n\\n\\ndef main():\\n    head = json.loads(sys.stdin.buffer.readline())\\n    size = int(head[\\\"size\\\"])\\n    if not 0 < size <= PACKAGE_MOST:\\n        refuse(\\\"package\\\")\\n    package = sys.stdin.buffer.read(size)\\n    if len(package) != size or hashlib.sha256(package).hexdigest() != head[\\\"sha256\\\"]:\\n        refuse(\\\"changed\\\")\\n    bwrap, prlimit = find(\\\"bwrap\\\"), find(\\\"prlimit\\\")\\n    if not bwrap or not prlimit:\\n        refuse(\\\"bubblewrap\\\")\\n    if os.geteuid() == 0:\\n        refuse(\\\"root\\\")\\n    if head[\\\"argv\\\"][0].startswith(\\\"/\\\") and not os.access(head[\\\"argv\\\"][0], os.X_OK):\\n        refuse(\\\"runtime\\\")\\n    memory, tasks = int(head[\\\"memory\\\"]), int(head[\\\"tasks\\\"])\\n\\n    box = [bwrap, \\\"--unshare-all\\\", \\\"--unshare-user\\\", \\\"--disable-userns\\\", \\\"--die-with-parent\\\", \\\"--new-session\\\", \\\"--cap-drop\\\", \\\"ALL\\\",\\n           \\\"--hostname\\\", \\\"box\\\", \\\"--clearenv\\\", \\\"--setenv\\\", \\\"PATH\\\", \\\"/usr/bin\\\", \\\"--setenv\\\", \\\"LANG\\\", \\\"C.UTF-8\\\", \\\"--setenv\\\", \\\"HOME\\\", \\\"/tmp\\\",\\n           \\\"--ro-bind\\\", \\\"/usr\\\", \\\"/usr\\\", \\\"--tmpfs\\\", \\\"/usr/local\\\", \\\"--remount-ro\\\", \\\"/usr/local\\\",\\n           \\\"--symlink\\\", \\\"usr/bin\\\", \\\"/bin\\\", \\\"--symlink\\\", \\\"usr/lib\\\", \\\"/lib\\\", \\\"--symlink\\\", \\\"usr/lib64\\\", \\\"/lib64\\\",\\n           \\\"--ro-bind-try\\\", \\\"/etc/alternatives\\\", \\\"/etc/alternatives\\\", \\\"--proc\\\", \\\"/proc\\\", \\\"--dev\\\", \\\"/dev\\\",\\n           \\\"--size\\\", str(32 << 20), \\\"--tmpfs\\\", \\\"/tmp\\\"]\\n    try:\\n        for name, body in json.loads(package)[\\\"files\\\"].items():\\n            box += [\\\"--perms\\\", \\\"0555\\\", \\\"--ro-bind-data\\\", str(given(base64.b64decode(body, validate=True))), \\\"/ext/\\\" + name]\\n    except (KeyError, TypeError, ValueError, AttributeError, binascii.Error):\\n        refuse(\\\"package\\\")\\n    box += [\\\"--remount-ro\\\", \\\"/\\\", \\\"--chdir\\\", \\\"/ext\\\", \\\"--seccomp\\\", str(given(seccomp()))]\\n    # Inside the box, where only the box's own programs count.\\n    inner = [prlimit, f\\\"--nproc={tasks}\\\", \\\"--core=0\\\", f\\\"--fsize={32 << 20}\\\", \\\"--nofile=256\\\"]\\n\\n    run = f\\\"/run/user/{os.geteuid()}\\\"\\n    scope = find(\\\"systemd-run\\\")\\n    if scope and os.path.exists(run + \\\"/systemd/private\\\"):\\n        # The whole box shares one limit, and swapping cannot hide it.\\n        os.environ[\\\"XDG_RUNTIME_DIR\\\"] = run\\n        start = [scope, \\\"--user\\\", \\\"--scope\\\", \\\"--quiet\\\", \\\"--collect\\\", \\\"-p\\\", f\\\"MemoryMax={memory}M\\\", \\\"-p\\\", \\\"MemorySwapMax=0\\\", \\\"-p\\\", f\\\"TasksMax={tasks + 8}\\\", \\\"-p\\\", \\\"CPUWeight=20\\\"]\\n        limits = \\\"group\\\"\\n    else:\\n        # Each program is limited instead, so fewer may run.\\n        start = []\\n        inner[1] = f\\\"--nproc={min(tasks, 4)}\\\"\\n        inner.append(f\\\"--as={memory << 20}\\\")\\n        limits = \\\"each\\\"\\n    os.nice(10)\\n    say(box=\\\"ready\\\", pid=os.getpid(), limits=limits)\\n    sys.stdout.flush()\\n    os.execv((start or box)[0], start + box + [\\\"--\\\"] + inner + [\\\"--\\\"] + head[\\\"argv\\\"])\\n\\n\\ntry:\\n    main()\\nexcept SystemExit:\\n    raise\\nexcept Exception as e:  # the app reads a word, the details go to the extension's log\\n    sys.stderr.write(f\\\"box: {type(e).__name__}: {e}\\\\n\\\")\\n    refuse(\\\"box\\\")\\n\", \"schema.json\": \"{\\n  \\\"$schema\\\": \\\"https://json-schema.org/draft/2020-12/schema\\\",\\n  \\\"$id\\\": \\\"urn:owlroot:schema:extension:1\\\",\\n  \\\"title\\\": \\\"OWL ROOT extension with code, format 1\\\",\\n  \\\"description\\\": \\\"A .owlx file: a manifest and the extension's files in base64. The program runs in Kali inside a box without network or files, and talks to the app in JSON-RPC, one message a line (docs/features/extension-code.md). The app also checks what a schema cannot express: the file is at most 12 MiB with 1 to 200 files whose names are relative paths, runtime.main is one of them and is a Linux x86-64 program exactly when the type is binary, ids are unique among parsers and among commands, and a parser needs the permission output.read.\\\",\\n  \\\"x-stability\\\": \\\"experimental\\\",\\n  \\\"type\\\": \\\"object\\\",\\n  \\\"required\\\": [\\n    \\\"format\\\",\\n    \\\"version\\\",\\n    \\\"manifest\\\",\\n    \\\"files\\\"\\n  ],\\n  \\\"additionalProperties\\\": false,\\n  \\\"properties\\\": {\\n    \\\"format\\\": {\\n      \\\"const\\\": \\\"owlroot-extension\\\"\\n    },\\n    \\\"version\\\": {\\n      \\\"const\\\": 1\\n    },\\n    \\\"manifest\\\": {\\n      \\\"$ref\\\": \\\"#/$defs/manifest\\\"\\n    },\\n    \\\"files\\\": {\\n      \\\"type\\\": \\\"object\\\",\\n      \\\"additionalProperties\\\": {\\n        \\\"type\\\": \\\"string\\\",\\n        \\\"pattern\\\": \\\"^[A-Za-z0-9+/]*={0,2}$\\\"\\n      },\\n      \\\"description\\\": \\\"Each file's path in the extension and its content in base64.\\\"\\n    }\\n  },\\n  \\\"$defs\\\": {\\n    \\\"id\\\": {\\n      \\\"type\\\": \\\"string\\\",\\n      \\\"pattern\\\": \\\"^[a-z0-9][a-z0-9-]{0,39}$\\\"\\n    },\\n    \\\"manifest\\\": {\\n      \\\"type\\\": \\\"object\\\",\\n      \\\"required\\\": [\\n        \\\"id\\\",\\n        \\\"version\\\",\\n        \\\"engine\\\",\\n        \\\"publisher\\\",\\n        \\\"name\\\",\\n        \\\"description\\\",\\n        \\\"runtime\\\",\\n        \\\"permissions\\\",\\n        \\\"contributes\\\"\\n      ],\\n      \\\"additionalProperties\\\": false,\\n      \\\"properties\\\": {\\n        \\\"id\\\": {\\n          \\\"type\\\": \\\"string\\\",\\n          \\\"pattern\\\": \\\"^(?!owlroot\\\\\\\\.)[a-z0-9][a-z0-9-]{0,39}\\\\\\\\.[a-z0-9][a-z0-9-]{0,39}$\\\",\\n          \\\"description\\\": \\\"publisher.name, for example acme.port-notes.\\\"\\n        },\\n        \\\"version\\\": {\\n          \\\"type\\\": \\\"string\\\",\\n          \\\"pattern\\\": \\\"^(0|[1-9]\\\\\\\\d{0,4})\\\\\\\\.(0|[1-9]\\\\\\\\d{0,4})\\\\\\\\.(0|[1-9]\\\\\\\\d{0,4})$\\\",\\n          \\\"description\\\": \\\"major.minor.patch. An update must have a higher version and the same publisher.\\\"\\n        },\\n        \\\"engine\\\": {\\n          \\\"const\\\": 1,\\n          \\\"description\\\": \\\"The version of the messages this extension speaks.\\\"\\n        },\\n        \\\"publisher\\\": {\\n          \\\"type\\\": \\\"string\\\",\\n          \\\"minLength\\\": 1,\\n          \\\"maxLength\\\": 48,\\n          \\\"pattern\\\": \\\"^[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff](?:[^<>\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff]*[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff])?$\\\",\\n          \\\"description\\\": \\\"Who makes it, as users see it.\\\"\\n        },\\n        \\\"name\\\": {\\n          \\\"type\\\": \\\"object\\\",\\n          \\\"required\\\": [\\n            \\\"ar\\\",\\n            \\\"en\\\"\\n          ],\\n          \\\"additionalProperties\\\": false,\\n          \\\"properties\\\": {\\n            \\\"ar\\\": {\\n              \\\"type\\\": \\\"string\\\",\\n              \\\"minLength\\\": 1,\\n              \\\"maxLength\\\": 48,\\n              \\\"pattern\\\": \\\"^[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff](?:[^<>\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff]*[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff])?$\\\",\\n              \\\"description\\\": \\\"Arabic\\\"\\n            },\\n            \\\"en\\\": {\\n              \\\"type\\\": \\\"string\\\",\\n              \\\"minLength\\\": 1,\\n              \\\"maxLength\\\": 48,\\n              \\\"pattern\\\": \\\"^[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff](?:[^<>\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff]*[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff])?$\\\",\\n              \\\"description\\\": \\\"English\\\"\\n            }\\n          },\\n          \\\"description\\\": \\\"What users see.\\\"\\n        },\\n        \\\"description\\\": {\\n          \\\"type\\\": \\\"object\\\",\\n          \\\"required\\\": [\\n            \\\"ar\\\",\\n            \\\"en\\\"\\n          ],\\n          \\\"additionalProperties\\\": false,\\n          \\\"properties\\\": {\\n            \\\"ar\\\": {\\n              \\\"type\\\": \\\"string\\\",\\n              \\\"minLength\\\": 1,\\n              \\\"maxLength\\\": 500,\\n              \\\"pattern\\\": \\\"^[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff](?:[^<>\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff]*[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff])?$\\\",\\n              \\\"description\\\": \\\"Arabic\\\"\\n            },\\n            \\\"en\\\": {\\n              \\\"type\\\": \\\"string\\\",\\n              \\\"minLength\\\": 1,\\n              \\\"maxLength\\\": 500,\\n              \\\"pattern\\\": \\\"^[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff](?:[^<>\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff]*[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff])?$\\\",\\n              \\\"description\\\": \\\"English\\\"\\n            }\\n          },\\n          \\\"description\\\": \\\"One or two sentences.\\\"\\n        },\\n        \\\"runtime\\\": {\\n          \\\"type\\\": \\\"object\\\",\\n          \\\"required\\\": [\\n            \\\"type\\\",\\n            \\\"main\\\"\\n          ],\\n          \\\"additionalProperties\\\": false,\\n          \\\"properties\\\": {\\n            \\\"type\\\": {\\n              \\\"enum\\\": [\\n                \\\"python\\\",\\n                \\\"lua\\\",\\n                \\\"binary\\\"\\n              ],\\n              \\\"description\\\": \\\"binary: a Linux program for x86-64, from C++, Rust, Go or another language. Link it statically.\\\"\\n            },\\n            \\\"main\\\": {\\n              \\\"type\\\": \\\"string\\\",\\n              \\\"pattern\\\": \\\"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){0,7}$\\\",\\n              \\\"description\\\": \\\"The file that is started.\\\"\\n            }\\n          }\\n        },\\n        \\\"permissions\\\": {\\n          \\\"type\\\": \\\"array\\\",\\n          \\\"maxItems\\\": 3,\\n          \\\"items\\\": {\\n            \\\"enum\\\": [\\n              \\\"output.read\\\",\\n              \\\"terminal.suggest\\\",\\n              \\\"storage\\\"\\n            ]\\n          },\\n          \\\"description\\\": \\\"output.read: the output of the programs its parsers name. terminal.suggest: offers commands the user can put in the terminal. storage: keeps up to 1 MB of its own.\\\"\\n        },\\n        \\\"contributes\\\": {\\n          \\\"type\\\": \\\"object\\\",\\n          \\\"additionalProperties\\\": false,\\n          \\\"properties\\\": {\\n            \\\"parsers\\\": {\\n              \\\"type\\\": \\\"array\\\",\\n              \\\"maxItems\\\": 20,\\n              \\\"items\\\": {\\n                \\\"type\\\": \\\"object\\\",\\n                \\\"required\\\": [\\n                  \\\"id\\\",\\n                  \\\"program\\\",\\n                  \\\"shows\\\"\\n                ],\\n                \\\"additionalProperties\\\": false,\\n                \\\"properties\\\": {\\n                  \\\"id\\\": {\\n                    \\\"$ref\\\": \\\"#/$defs/id\\\"\\n                  },\\n                  \\\"program\\\": {\\n                    \\\"type\\\": \\\"string\\\",\\n                    \\\"pattern\\\": \\\"^[A-Za-z0-9._+-]{1,64}$\\\",\\n                    \\\"description\\\": \\\"The program whose output it reads.\\\"\\n                  },\\n                  \\\"shows\\\": {\\n                    \\\"enum\\\": [\\n                      \\\"hosts\\\",\\n                      \\\"ports\\\",\\n                      \\\"paths\\\",\\n                      \\\"creds\\\",\\n                      \\\"cracked\\\"\\n                    ],\\n                    \\\"description\\\": \\\"The kind of rows it answers with.\\\"\\n                  }\\n                }\\n              }\\n            },\\n            \\\"commands\\\": {\\n              \\\"type\\\": \\\"array\\\",\\n              \\\"maxItems\\\": 20,\\n              \\\"items\\\": {\\n                \\\"type\\\": \\\"object\\\",\\n                \\\"required\\\": [\\n                  \\\"id\\\",\\n                  \\\"title\\\",\\n                  \\\"input\\\"\\n                ],\\n                \\\"additionalProperties\\\": false,\\n                \\\"properties\\\": {\\n                  \\\"id\\\": {\\n                    \\\"$ref\\\": \\\"#/$defs/id\\\"\\n                  },\\n                  \\\"title\\\": {\\n                    \\\"type\\\": \\\"object\\\",\\n                    \\\"required\\\": [\\n                      \\\"ar\\\",\\n                      \\\"en\\\"\\n                    ],\\n                    \\\"additionalProperties\\\": false,\\n                    \\\"properties\\\": {\\n                      \\\"ar\\\": {\\n                        \\\"type\\\": \\\"string\\\",\\n                        \\\"minLength\\\": 1,\\n                        \\\"maxLength\\\": 60,\\n                        \\\"pattern\\\": \\\"^[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff](?:[^<>\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff]*[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff])?$\\\",\\n                        \\\"description\\\": \\\"Arabic\\\"\\n                      },\\n                      \\\"en\\\": {\\n                        \\\"type\\\": \\\"string\\\",\\n                        \\\"minLength\\\": 1,\\n                        \\\"maxLength\\\": 60,\\n                        \\\"pattern\\\": \\\"^[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff](?:[^<>\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff]*[^<>\\\\\\\\s\\\\\\\\u0000-\\\\\\\\u001f\\\\\\\\u007f-\\\\\\\\u009f\\\\\\\\u00ad\\\\\\\\u200b-\\\\\\\\u200d\\\\\\\\u2028-\\\\\\\\u202e\\\\\\\\u2060-\\\\\\\\u2069\\\\\\\\ufeff])?$\\\",\\n                        \\\"description\\\": \\\"English\\\"\\n                      }\\n                    },\\n                    \\\"description\\\": \\\"The button's text.\\\"\\n                  },\\n                  \\\"input\\\": {\\n                    \\\"enum\\\": [\\n                      \\\"none\\\",\\n                      \\\"text\\\",\\n                      \\\"file\\\"\\n                    ],\\n                    \\\"description\\\": \\\"none, text (the user writes or pastes one first), or file (the user chooses one, at most 4 MiB).\\\"\\n                  }\\n                }\\n              }\\n            }\\n          }\\n        }\\n      }\\n    }\\n  }\\n}\\n\", \"python/owl.py\": \"\\\"\\\"\\\"OWL ROOT extensions in Python: engine 1. Copy this file into your extension.\\n\\n    import owl\\n\\n    @owl.command(\\\"hello\\\")\\n    def hello(text):\\n        return owl.view(owl.table([\\\"Word\\\", \\\"Length\\\"], [[w, len(w)] for w in text.split()]))\\n\\n    owl.run()\\n\\nA command gets the text the user gave it (\\\"\\\" when it asks for none) and returns a view.\\nOne whose input is \\\"file\\\" gets the file the user chose: file.name and file.data (bytes).\\nA parser gets the command line and its output, and returns rows (dictionaries).\\nWhat you print goes to the log of the extension, as with owl.log().\\n\\\"\\\"\\\"\\nimport base64\\nimport collections\\nimport json\\nimport sys\\n\\n_commands, _parsers, _next, _out = {}, {}, 0, sys.stdout\\nFile = collections.namedtuple(\\\"File\\\", \\\"name data\\\")\\nlang = \\\"en\\\"  # the language of the app: \\\"ar\\\" or \\\"en\\\"\\npermissions = []\\n\\n\\nclass Refuse(Exception):\\n    \\\"\\\"\\\"Raise it with a sentence for the user when the input makes no sense.\\\"\\\"\\\"\\n\\n\\ndef command(id):\\n    return lambda f: _commands.setdefault(id, f)\\n\\n\\ndef parser(id):\\n    return lambda f: _parsers.setdefault(id, f)\\n\\n\\ndef say(ar, en):\\n    \\\"\\\"\\\"The text in the language of the app.\\\"\\\"\\\"\\n    return ar if lang == \\\"ar\\\" else en\\n\\n\\ndef log(*what):\\n    print(*what, file=sys.stderr, flush=True)\\n\\n\\n# ---- what a view holds ----\\ndef text(t):\\n    return {\\\"type\\\": \\\"text\\\", \\\"text\\\": t}\\n\\n\\ndef note(t):\\n    return {\\\"type\\\": \\\"note\\\", \\\"text\\\": t}\\n\\n\\ndef table(columns, rows):\\n    return {\\\"type\\\": \\\"table\\\", \\\"columns\\\": list(columns), \\\"rows\\\": [list(r) for r in rows]}\\n\\n\\ndef details(items):\\n    return {\\\"type\\\": \\\"details\\\", \\\"items\\\": [{\\\"label\\\": k, \\\"value\\\": v} for k, v in (items.items() if hasattr(items, \\\"items\\\") else items)]}\\n\\n\\ndef view(*blocks, title=\\\"\\\", commands=()):\\n    \\\"\\\"\\\"commands: strings, or (label, command). They need the permission terminal.suggest.\\\"\\\"\\\"\\n    offered = [{\\\"command\\\": c} if isinstance(c, str) else {\\\"label\\\": c[0], \\\"command\\\": c[1]} for c in commands]\\n    return {\\\"view\\\": {\\\"title\\\": title, \\\"blocks\\\": list(blocks), \\\"commands\\\": offered}}\\n\\n\\n# ---- what the app keeps for the extension (permission: storage) ----\\ndef _ask(method, params):\\n    global _next\\n    _next += 1\\n    _send({\\\"jsonrpc\\\": \\\"2.0\\\", \\\"id\\\": f\\\"x{_next}\\\", \\\"method\\\": method, \\\"params\\\": params})\\n    answer = json.loads(sys.stdin.readline())  # the app sends nothing else until this request ends\\n    if \\\"error\\\" in answer:\\n        why = answer[\\\"error\\\"][\\\"message\\\"]\\n        if why == \\\"permission\\\":\\n            raise Refuse(say(\\\"سُحبت من الإضافة صلاحية حفظ البيانات، وهي تحتاجها لهذا الطلب.\\\", \\\"This request needs the permission to keep data, which was taken back.\\\"))\\n        raise RuntimeError(why)\\n    return answer[\\\"result\\\"]\\n\\n\\ndef load(key, otherwise=None):\\n    got = _ask(\\\"storage.get\\\", {\\\"key\\\": key})[\\\"value\\\"]\\n    return otherwise if got is None else got\\n\\n\\ndef save(key, value):\\n    _ask(\\\"storage.set\\\", {\\\"key\\\": key, \\\"value\\\": value})\\n\\n\\ndef _send(message):\\n    _out.write(json.dumps(message, ensure_ascii=False) + \\\"\\\\n\\\")\\n    _out.flush()\\n\\n\\ndef _answer(method, p):\\n    global lang, permissions\\n    if method == \\\"initialize\\\":\\n        lang, permissions = p[\\\"lang\\\"], p[\\\"permissions\\\"]\\n        return {}\\n    if method == \\\"command.run\\\":\\n        f = p.get(\\\"file\\\")\\n        return _commands[p[\\\"command\\\"]](File(f[\\\"name\\\"], base64.b64decode(f[\\\"data\\\"])) if f else p.get(\\\"text\\\", \\\"\\\"))\\n    if method == \\\"parser.run\\\":\\n        return {\\\"rows\\\": list(_parsers[p[\\\"parser\\\"]](p[\\\"command\\\"], p[\\\"output\\\"]))}\\n    raise RuntimeError(\\\"unknown method\\\")\\n\\n\\ndef run():\\n    sys.stdout = sys.stderr  # the real output carries the messages\\n    for line in sys.stdin:\\n        m = json.loads(line)\\n        try:\\n            _send({\\\"jsonrpc\\\": \\\"2.0\\\", \\\"id\\\": m[\\\"id\\\"], \\\"result\\\": _answer(m[\\\"method\\\"], m[\\\"params\\\"])})\\n        except Refuse as e:\\n            _send({\\\"jsonrpc\\\": \\\"2.0\\\", \\\"id\\\": m[\\\"id\\\"], \\\"error\\\": {\\\"code\\\": 1, \\\"message\\\": str(e)}})\\n        except Exception as e:\\n            import traceback\\n            traceback.print_exc()\\n            _send({\\\"jsonrpc\\\": \\\"2.0\\\", \\\"id\\\": m[\\\"id\\\"], \\\"error\\\": {\\\"code\\\": 2, \\\"message\\\": f\\\"{type(e).__name__}: {e}\\\"}})\\n\", \"lua/owl.lua\": \"-- OWL ROOT extensions in Lua 5.4: engine 1. Copy this file into your extension.\\n--\\n--     local owl = require \\\"owl\\\"\\n--     owl.command(\\\"hello\\\", function(text)\\n--       return owl.view{ owl.table({\\\"Word\\\", \\\"Length\\\"}, {{text, #text}}), title = \\\"Hello\\\" }\\n--     end)\\n--     owl.run()\\n--\\n-- A command gets the text the user gave it (\\\"\\\" when it asks for none) and returns a view. One\\n-- whose input is \\\"file\\\" gets the file the user chose: file.name and file.data (bytes).\\n-- A parser gets the command line and its output, and returns a list of rows.\\n-- What you print goes to the log of the extension.\\nlocal owl = { lang = \\\"en\\\", permissions = {} }\\nlocal commands, parsers, asked = {}, {}, 0\\nlocal out = io.stdout\\nlocal List = {}  -- marks a table as a list, so an empty one is still written as []\\nlocal function list(t) return setmetatable(t or {}, List) end\\n\\n-- ---- JSON ----\\nlocal escapes = { ['\\\"'] = '\\\\\\\\\\\"', [\\\"\\\\\\\\\\\"] = \\\"\\\\\\\\\\\\\\\\\\\", [\\\"\\\\n\\\"] = \\\"\\\\\\\\n\\\", [\\\"\\\\r\\\"] = \\\"\\\\\\\\r\\\", [\\\"\\\\t\\\"] = \\\"\\\\\\\\t\\\" }\\n-- Bytes that are not UTF-8 become \\\"?\\\", because a message must be.\\nlocal function valid(s)\\n  local parts, from = {}, 1\\n  while true do\\n    local n, bad = utf8.len(s, from)\\n    if n then break end\\n    parts[#parts + 1] = s:sub(from, bad - 1)\\n    from = bad + 1\\n  end\\n  if from == 1 then return s end\\n  parts[#parts + 1] = s:sub(from)\\n  return table.concat(parts, \\\"?\\\")\\nend\\nlocal function quote(s)\\n  return '\\\"' .. valid(s):gsub('[%c\\\"\\\\\\\\\\\\127]', function(c) return escapes[c] or (\\\"\\\\\\\\u%04x\\\"):format(c:byte()) end) .. '\\\"'\\nend\\nlocal function encode(v)\\n  local kind = type(v)\\n  if kind == \\\"string\\\" then return quote(v) end\\n  if kind == \\\"boolean\\\" then return tostring(v) end\\n  if kind == \\\"number\\\" then\\n    if v ~= v or v == math.huge or v == -math.huge then return \\\"null\\\" end\\n    return math.type(v) == \\\"integer\\\" and tostring(v) or (\\\"%.17g\\\"):format(v)\\n  end\\n  if kind ~= \\\"table\\\" then return \\\"null\\\" end\\n  local parts = {}\\n  if getmetatable(v) == List or #v > 0 then\\n    for i = 1, #v do parts[i] = encode(v[i]) end\\n    return \\\"[\\\" .. table.concat(parts, \\\",\\\") .. \\\"]\\\"\\n  end\\n  for k, x in pairs(v) do parts[#parts + 1] = quote(tostring(k)) .. \\\":\\\" .. encode(x) end\\n  return \\\"{\\\" .. table.concat(parts, \\\",\\\") .. \\\"}\\\"\\nend\\nlocal letters = { n = \\\"\\\\n\\\", t = \\\"\\\\t\\\", r = \\\"\\\\r\\\", b = \\\"\\\\b\\\", f = \\\"\\\\f\\\" }\\nlocal function decode(s)\\n  local at = 1\\n  local function bad() error(\\\"bad JSON at \\\" .. at, 0) end\\n  local function space() at = s:find(\\\"[^ \\\\t\\\\r\\\\n]\\\", at) or #s + 1 end\\n  local function take(c) space(); if s:sub(at, at) == c then at = at + 1; return true end end\\n  local function need(c) if not take(c) then bad() end end\\n  local function text()\\n    need('\\\"')\\n    local parts = {}\\n    while true do\\n      local stop = s:find('[\\\"\\\\\\\\]', at) or bad()\\n      parts[#parts + 1] = s:sub(at, stop - 1)\\n      at = stop + 1\\n      if s:sub(stop, stop) == '\\\"' then return table.concat(parts) end\\n      local c = s:sub(at, at)\\n      at = at + 1\\n      if c == \\\"u\\\" then\\n        local n = tonumber(s:match(\\\"^%x%x%x%x\\\", at) or bad(), 16)\\n        at = at + 4\\n        local low = n >= 0xD800 and n < 0xDC00 and s:match(\\\"^\\\\\\\\u(%x%x%x%x)\\\", at)\\n        if low then n = 0x10000 + ((n - 0xD800) << 10) + (tonumber(low, 16) - 0xDC00); at = at + 6 end\\n        parts[#parts + 1] = utf8.char(n)\\n      else\\n        parts[#parts + 1] = letters[c] or c\\n      end\\n    end\\n  end\\n  local function value(depth)\\n    if depth > 64 then bad() end\\n    space()\\n    local c = s:sub(at, at)\\n    if c == '\\\"' then return text() end\\n    if take(\\\"{\\\") then\\n      local o = {}\\n      if take(\\\"}\\\") then return o end\\n      repeat\\n        space()\\n        local k = text()\\n        need(\\\":\\\")\\n        o[k] = value(depth + 1)\\n      until not take(\\\",\\\")\\n      need(\\\"}\\\")\\n      return o\\n    end\\n    if take(\\\"[\\\") then\\n      local a, n = list(), 0\\n      if take(\\\"]\\\") then return a end\\n      repeat n = n + 1; a[n] = value(depth + 1) until not take(\\\",\\\")\\n      need(\\\"]\\\")\\n      return a\\n    end\\n    for word, v in pairs({ [\\\"true\\\"] = true, [\\\"false\\\"] = false }) do\\n      if s:sub(at, at + #word - 1) == word then at = at + #word; return v end\\n    end\\n    if s:sub(at, at + 3) == \\\"null\\\" then at = at + 4; return nil end\\n    local n = s:match(\\\"^-?%d+%.?%d*[eE]?[+-]?%d*\\\", at) or bad()\\n    at = at + #n\\n    return tonumber(n)\\n  end\\n  return value(0)\\nend\\n\\nlocal alphabet = {}\\nfor i, c in utf8.codes(\\\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\\\") do alphabet[c] = i - 1 end\\nlocal function base64(s)\\n  local parts, n = {}, 0\\n  for i = 1, #s - 3, 4 do\\n    local a, b, c, d = s:byte(i, i + 3)\\n    local v = alphabet[a] << 18 | alphabet[b] << 12 | (alphabet[c] or 0) << 6 | (alphabet[d] or 0)\\n    n = n + 1\\n    parts[n] = string.char(v >> 16, v >> 8 & 255, v & 255):sub(1, not alphabet[c] and 1 or not alphabet[d] and 2 or 3)\\n  end\\n  return table.concat(parts)\\nend\\n\\n-- ---- what an extension declares and answers ----\\nfunction owl.command(id, f) commands[id] = f end\\nfunction owl.parser(id, f) parsers[id] = f end\\n--- The text in the language of the app.\\nfunction owl.say(ar, en) return owl.lang == \\\"ar\\\" and ar or en end\\nfunction owl.log(...)\\n  local parts = table.pack(...)\\n  for i = 1, parts.n do parts[i] = tostring(parts[i]) end\\n  io.stderr:write(table.concat(parts, \\\" \\\"), \\\"\\\\n\\\")\\nend\\n--- Ends the request with a sentence for the user, when the input makes no sense.\\nfunction owl.refuse(sentence) error({ refuse = sentence }, 0) end\\n\\nfunction owl.text(t) return { type = \\\"text\\\", text = t } end\\nfunction owl.note(t) return { type = \\\"note\\\", text = t } end\\n--- rows: a list of lists, each as long as columns. Use \\\"\\\" for an empty cell.\\nfunction owl.table(columns, rows)\\n  for _, r in ipairs(rows) do setmetatable(r, List) end\\n  return { type = \\\"table\\\", columns = list(columns), rows = list(rows) }\\nend\\n--- items: a list of {label, value}.\\nfunction owl.details(items)\\n  local all = list()\\n  for i, x in ipairs(items) do all[i] = { label = x[1], value = x[2] } end\\n  return { type = \\\"details\\\", items = all }\\nend\\n--- The blocks in order; also title = \\\"...\\\", and commands = { {label, command}, ... }, which\\n--- needs the permission terminal.suggest.\\nfunction owl.view(v)\\n  local blocks, offered = list(), list()\\n  for i, b in ipairs(v) do blocks[i] = b end\\n  for i, c in ipairs(v.commands or {}) do offered[i] = type(c) == \\\"string\\\" and { command = c } or { label = c[1], command = c[2] } end\\n  return { view = { title = v.title or \\\"\\\", blocks = blocks, commands = offered } }\\nend\\n\\n-- ---- the messages ----\\nlocal function send(message)\\n  out:write(encode(message), \\\"\\\\n\\\")\\n  out:flush()\\nend\\nlocal function ask(method, params)\\n  asked = asked + 1\\n  send({ jsonrpc = \\\"2.0\\\", id = \\\"x\\\" .. asked, method = method, params = params })\\n  local answer = decode(io.read(\\\"L\\\") or error(\\\"the app is gone\\\", 0))  -- nothing else comes until this request ends\\n  if answer.error then\\n    if answer.error.message == \\\"permission\\\" then\\n      owl.refuse(owl.say(\\\"سُحبت من الإضافة صلاحية حفظ البيانات، وهي تحتاجها لهذا الطلب.\\\", \\\"This request needs the permission to keep data, which was taken back.\\\"))\\n    end\\n    error(answer.error.message, 0)\\n  end\\n  return answer.result\\nend\\n--- What the app keeps for the extension (permission: storage).\\nfunction owl.load(key, otherwise)\\n  local got = ask(\\\"storage.get\\\", { key = key }).value\\n  if got == nil then return otherwise end\\n  return got\\nend\\nfunction owl.save(key, value) ask(\\\"storage.set\\\", { key = key, value = value }) end\\n\\nlocal function answer(method, p)\\n  if method == \\\"initialize\\\" then\\n    owl.lang, owl.permissions = p.lang, p.permissions\\n    return {}\\n  elseif method == \\\"command.run\\\" then\\n    local f = commands[p.command] or error(\\\"no command \\\" .. tostring(p.command), 0)\\n    return f(p.file and { name = p.file.name, data = base64(p.file.data) } or p.text or \\\"\\\")\\n  elseif method == \\\"parser.run\\\" then\\n    local f = parsers[p.parser] or error(\\\"no parser \\\" .. tostring(p.parser), 0)\\n    return { rows = list(f(p.command, p.output)) }\\n  end\\n  error(\\\"unknown method\\\", 0)\\nend\\n\\n--- Answers the app until it closes.\\nfunction owl.run()\\n  print = owl.log\\n  for line in io.lines() do\\n    local m = decode(line)\\n    local ok, got = xpcall(answer, function(e)\\n      return type(e) == \\\"table\\\" and e or { message = tostring(e), trace = debug.traceback(tostring(e), 2) }\\n    end, m.method, m.params)\\n    if ok then\\n      send({ jsonrpc = \\\"2.0\\\", id = m.id, result = got })\\n    elseif got.refuse then\\n      send({ jsonrpc = \\\"2.0\\\", id = m.id, error = { code = 1, message = got.refuse } })\\n    else\\n      io.stderr:write(got.trace or tostring(got.message), \\\"\\\\n\\\")\\n      send({ jsonrpc = \\\"2.0\\\", id = m.id, error = { code = 2, message = tostring(got.message) } })\\n    end\\n  end\\nend\\n\\nreturn owl\\n\", \"cpp/owl.hpp\": \"// OWL ROOT extensions in C++17: engine 1. One header, no libraries. Copy it into your extension.\\n//\\n//     #include \\\"owl.hpp\\\"\\n//     int main() {\\n//       owl::command(\\\"count\\\", [](const std::string& text) {\\n//         return owl::View().details({{\\\"Bytes\\\", std::to_string(text.size())}});\\n//       });\\n//       return owl::run();\\n//     }\\n//\\n// Build it statically, so it runs on every Kali:  g++ -std=c++17 -O2 -static -s main.cpp -o bin/main\\n// Print nothing yourself: the output carries the messages. Use std::cerr for your log.\\n#pragma once\\n#include <cstdint>\\n#include <functional>\\n#include <iostream>\\n#include <map>\\n#include <stdexcept>\\n#include <string>\\n#include <utility>\\n#include <vector>\\n\\nnamespace owl {\\n\\n/// Throw it with a sentence for the user when the input makes no sense.\\nstruct Refuse : std::runtime_error { using std::runtime_error::runtime_error; };\\n\\ninline std::string& lang() { static std::string l = \\\"en\\\"; return l; }\\n/// The text in the language of the app.\\ninline std::string say(const std::string& ar, const std::string& en) { return lang() == \\\"ar\\\" ? ar : en; }\\n\\n// ---- JSON, as much of it as the messages use ----\\nstruct Json {\\n  enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;\\n  std::string text;  // a string's value, or a number as written\\n  bool yes = false;\\n  std::vector<Json> items;\\n  std::map<std::string, Json> fields;\\n  const Json& operator[](const std::string& key) const { static const Json none; auto i = fields.find(key); return i == fields.end() ? none : i->second; }\\n};\\n\\nclass Reader {\\n  const std::string& s; size_t i = 0;\\n  [[noreturn]] void bad() const { throw std::runtime_error(\\\"bad JSON at \\\" + std::to_string(i)); }\\n  void space() { while (i < s.size() && (s[i] == ' ' || s[i] == '\\\\t' || s[i] == '\\\\r' || s[i] == '\\\\n')) ++i; }\\n  bool take(char c) { space(); if (i < s.size() && s[i] == c) { ++i; return true; } return false; }\\n  void need(char c) { if (!take(c)) bad(); }\\n  unsigned hex4() { unsigned v = 0; for (int n = 0; n < 4; ++n) { if (i >= s.size()) bad(); char c = s[i++]; v = v * 16 + (c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : (bad(), 0)); } return v; }\\n  static void utf8(std::string& o, uint32_t c) {\\n    if (c < 0x80) o += char(c);\\n    else if (c < 0x800) { o += char(0xC0 | c >> 6); o += char(0x80 | (c & 63)); }\\n    else if (c < 0x10000) { o += char(0xE0 | c >> 12); o += char(0x80 | (c >> 6 & 63)); o += char(0x80 | (c & 63)); }\\n    else { o += char(0xF0 | c >> 18); o += char(0x80 | (c >> 12 & 63)); o += char(0x80 | (c >> 6 & 63)); o += char(0x80 | (c & 63)); }\\n  }\\n  std::string string() {\\n    std::string o; need('\\\"');\\n    while (true) {\\n      if (i >= s.size()) bad();\\n      char c = s[i++];\\n      if (c == '\\\"') return o;\\n      if (c != '\\\\\\\\') { o += c; continue; }\\n      if (i >= s.size()) bad();\\n      switch (c = s[i++]) {\\n        case 'n': o += '\\\\n'; break; case 't': o += '\\\\t'; break; case 'r': o += '\\\\r'; break; case 'b': o += '\\\\b'; break; case 'f': o += '\\\\f'; break;\\n        case 'u': { uint32_t u = hex4(); if (u >= 0xD800 && u < 0xDC00 && s.compare(i, 2, \\\"\\\\\\\\u\\\") == 0) { i += 2; u = 0x10000 + ((u - 0xD800) << 10) + (hex4() - 0xDC00); } utf8(o, u); break; }\\n        default: o += c;\\n      }\\n    }\\n  }\\n public:\\n  explicit Reader(const std::string& text) : s(text) {}\\n  Json value(int depth = 0) {\\n    if (depth > 64) bad();\\n    space(); Json j;\\n    if (i >= s.size()) bad();\\n    if (s[i] == '\\\"') { j.kind = Json::String; j.text = string(); }\\n    else if (take('{')) { j.kind = Json::Object; if (!take('}')) { do { space(); std::string k = string(); need(':'); j.fields[k] = value(depth + 1); } while (take(',')); need('}'); } }\\n    else if (take('[')) { j.kind = Json::Array; if (!take(']')) { do j.items.push_back(value(depth + 1)); while (take(',')); need(']'); } }\\n    else if (s.compare(i, 4, \\\"true\\\") == 0) { i += 4; j.kind = Json::Bool; j.yes = true; }\\n    else if (s.compare(i, 5, \\\"false\\\") == 0) { i += 5; j.kind = Json::Bool; }\\n    else if (s.compare(i, 4, \\\"null\\\") == 0) i += 4;\\n    else { size_t from = i; while (i < s.size() && std::string(\\\"+-.0123456789eE\\\").find(s[i]) != std::string::npos) ++i; if (i == from) bad(); j.kind = Json::Number; j.text = s.substr(from, i - from); }\\n    return j;\\n  }\\n};\\n\\n/// A JSON string. Bytes that are not UTF-8 become \\\"?\\\", because a message must be.\\ninline std::string quote(const std::string& s) {\\n  static const char* hex = \\\"0123456789abcdef\\\";\\n  std::string o = \\\"\\\\\\\"\\\";\\n  for (size_t i = 0; i < s.size();) {\\n    unsigned char c = s[i];\\n    if (c == '\\\"' || c == '\\\\\\\\') { o += '\\\\\\\\'; o += char(c); ++i; }\\n    else if (c < 0x20 || c == 0x7F) { o += \\\"\\\\\\\\u00\\\"; o += hex[c >> 4]; o += hex[c & 15]; ++i; }\\n    else if (c < 0x80) { o += char(c); ++i; }\\n    else {\\n      int n = c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : 0;\\n      bool ok = n > 0 && i + n < s.size();\\n      for (int k = 1; ok && k <= n; ++k) ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;\\n      if (ok && ((c == 0xE0 && (unsigned char)s[i + 1] < 0xA0) || (c == 0xED && (unsigned char)s[i + 1] > 0x9F) || (c == 0xF0 && (unsigned char)s[i + 1] < 0x90) || (c == 0xF4 && (unsigned char)s[i + 1] > 0x8F))) ok = false;\\n      if (ok) { o.append(s, i, n + 1); i += n + 1; } else { o += '?'; ++i; }\\n    }\\n  }\\n  return o + \\\"\\\\\\\"\\\";\\n}\\n\\n/// What a command answers with. Each call adds something below the last.\\nclass View {\\n  std::string head, blocks, offered;\\n  View& add(const std::string& b) { blocks += (blocks.empty() ? \\\"\\\" : \\\",\\\") + b; return *this; }\\n public:\\n  View& title(const std::string& t) { head = t; return *this; }\\n  View& text(const std::string& t) { return add(\\\"{\\\\\\\"type\\\\\\\":\\\\\\\"text\\\\\\\",\\\\\\\"text\\\\\\\":\\\" + quote(t) + \\\"}\\\"); }\\n  View& note(const std::string& t) { return add(\\\"{\\\\\\\"type\\\\\\\":\\\\\\\"note\\\\\\\",\\\\\\\"text\\\\\\\":\\\" + quote(t) + \\\"}\\\"); }\\n  View& table(const std::vector<std::string>& columns, const std::vector<std::vector<std::string>>& rows) {\\n    auto line = [](const std::vector<std::string>& v) { std::string o = \\\"[\\\"; for (auto& x : v) o += (o.size() > 1 ? \\\",\\\" : \\\"\\\") + quote(x); return o + \\\"]\\\"; };\\n    std::string o = \\\"{\\\\\\\"type\\\\\\\":\\\\\\\"table\\\\\\\",\\\\\\\"columns\\\\\\\":\\\" + line(columns) + \\\",\\\\\\\"rows\\\\\\\":[\\\";\\n    for (size_t i = 0; i < rows.size(); ++i) o += (i ? \\\",\\\" : \\\"\\\") + line(rows[i]);\\n    return add(o + \\\"]}\\\");\\n  }\\n  View& details(const std::vector<std::pair<std::string, std::string>>& items) {\\n    std::string o = \\\"{\\\\\\\"type\\\\\\\":\\\\\\\"details\\\\\\\",\\\\\\\"items\\\\\\\":[\\\";\\n    for (size_t i = 0; i < items.size(); ++i) o += std::string(i ? \\\",\\\" : \\\"\\\") + \\\"{\\\\\\\"label\\\\\\\":\\\" + quote(items[i].first) + \\\",\\\\\\\"value\\\\\\\":\\\" + quote(items[i].second) + \\\"}\\\";\\n    return add(o + \\\"]}\\\");\\n  }\\n  /// A command the user can put in the terminal. Needs the permission terminal.suggest.\\n  View& suggest(const std::string& label, const std::string& command) { offered += (offered.empty() ? \\\"\\\" : \\\",\\\") + (\\\"{\\\\\\\"label\\\\\\\":\\\" + quote(label) + \\\",\\\\\\\"command\\\\\\\":\\\" + quote(command) + \\\"}\\\"); return *this; }\\n  std::string json() const { return \\\"{\\\\\\\"view\\\\\\\":{\\\\\\\"title\\\\\\\":\\\" + quote(head) + \\\",\\\\\\\"blocks\\\\\\\":[\\\" + blocks + \\\"],\\\\\\\"commands\\\\\\\":[\\\" + offered + \\\"]}}\\\"; }\\n};\\n\\n/// A file the user chose, for a command whose input is \\\"file\\\".\\nstruct File { std::string name, data; };\\nusing Row = std::map<std::string, std::string>;\\nusing Command = std::function<View(const std::string& text)>;\\nusing Parser = std::function<std::vector<Row>(const std::string& command, const std::string& output)>;\\ninline std::map<std::string, Command>& commands() { static std::map<std::string, Command> m; return m; }\\ninline std::map<std::string, Parser>& parsers() { static std::map<std::string, Parser> m; return m; }\\ninline std::map<std::string, std::function<View(const File&)>>& files() { static std::map<std::string, std::function<View(const File&)>> m; return m; }\\ninline void command(const std::string& id, Command f) { commands()[id] = std::move(f); }\\ninline void parser(const std::string& id, Parser f) { parsers()[id] = std::move(f); }\\n\\ninline void file_command(const std::string& id, std::function<View(const File&)> f) { files()[id] = std::move(f); }\\n\\ninline std::string base64(const std::string& s) {\\n  std::string o; uint32_t v = 0; int bits = 0;\\n  for (char c : s) {\\n    int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;\\n    if (d < 0) continue;\\n    v = v << 6 | uint32_t(d); bits += 6;\\n    if (bits >= 8) { bits -= 8; o += char(v >> bits & 255); }\\n  }\\n  return o;\\n}\\n\\n// ---- what the app keeps for the extension (permission: storage) ----\\ninline Json ask(const std::string& method, const std::string& params) {\\n  static int n = 0;\\n  std::cout << \\\"{\\\\\\\"jsonrpc\\\\\\\":\\\\\\\"2.0\\\\\\\",\\\\\\\"id\\\\\\\":\\\\\\\"x\\\" << ++n << \\\"\\\\\\\",\\\\\\\"method\\\\\\\":\\\\\\\"\\\" << method << \\\"\\\\\\\",\\\\\\\"params\\\\\\\":\\\" << params << \\\"}\\\" << std::endl;\\n  std::string line;  // the app sends nothing else until this request ends\\n  if (!std::getline(std::cin, line)) throw std::runtime_error(\\\"the app is gone\\\");\\n  const Json m = Reader(line).value();\\n  if (m[\\\"error\\\"].kind == Json::Object) {\\n    const std::string& why = m[\\\"error\\\"][\\\"message\\\"].text;\\n    if (why == \\\"permission\\\") throw Refuse(say(\\\"سُحبت من الإضافة صلاحية حفظ البيانات، وهي تحتاجها لهذا الطلب.\\\", \\\"This request needs the permission to keep data, which was taken back.\\\"));\\n    throw std::runtime_error(why);\\n  }\\n  return m[\\\"result\\\"];\\n}\\ninline void save(const std::string& key, const std::string& value) { ask(\\\"storage.set\\\", \\\"{\\\\\\\"key\\\\\\\":\\\" + quote(key) + \\\",\\\\\\\"value\\\\\\\":\\\" + quote(value) + \\\"}\\\"); }\\ninline std::string load(const std::string& key, const std::string& otherwise = \\\"\\\") {\\n  const Json got = ask(\\\"storage.get\\\", \\\"{\\\\\\\"key\\\\\\\":\\\" + quote(key) + \\\"}\\\")[\\\"value\\\"];\\n  return got.kind == Json::Null ? otherwise : got.text;\\n}\\n\\n/// Answers the app until it closes.\\ninline int run() {\\n  std::ios::sync_with_stdio(false);\\n  std::string line;\\n  while (std::getline(std::cin, line)) {\\n    std::string id = \\\"null\\\", out;\\n    try {\\n      const Json m = Reader(line).value();\\n      id = m[\\\"id\\\"].kind == Json::String ? quote(m[\\\"id\\\"].text) : m[\\\"id\\\"].text;\\n      const Json& p = m[\\\"params\\\"];\\n      const std::string& method = m[\\\"method\\\"].text;\\n      if (method == \\\"initialize\\\") { lang() = p[\\\"lang\\\"].text; out = \\\"{}\\\"; }\\n      else if (method == \\\"command.run\\\") {\\n        const Json& f = p[\\\"file\\\"];\\n        out = f.kind == Json::Object ? files().at(p[\\\"command\\\"].text)({f[\\\"name\\\"].text, base64(f[\\\"data\\\"].text)}).json() : commands().at(p[\\\"command\\\"].text)(p[\\\"text\\\"].text).json();\\n      }\\n      else if (method == \\\"parser.run\\\") {\\n        for (auto& row : parsers().at(p[\\\"parser\\\"].text)(p[\\\"command\\\"].text, p[\\\"output\\\"].text)) {\\n          std::string r;\\n          for (auto& [k, v] : row) r += (r.empty() ? \\\"\\\" : \\\",\\\") + quote(k) + \\\":\\\" + quote(v);\\n          out += (out.empty() ? \\\"{\\\" : \\\",{\\\") + r + \\\"}\\\";\\n        }\\n        out = \\\"{\\\\\\\"rows\\\\\\\":[\\\" + out + \\\"]}\\\";\\n      } else throw std::runtime_error(\\\"unknown method\\\");\\n      out = \\\"\\\\\\\"result\\\\\\\":\\\" + out;\\n    } catch (const Refuse& e) { out = std::string(\\\"\\\\\\\"error\\\\\\\":{\\\\\\\"code\\\\\\\":1,\\\\\\\"message\\\\\\\":\\\") + quote(e.what()) + \\\"}\\\"; }\\n    catch (const std::exception& e) { std::cerr << e.what() << std::endl; out = std::string(\\\"\\\\\\\"error\\\\\\\":{\\\\\\\"code\\\\\\\":2,\\\\\\\"message\\\\\\\":\\\") + quote(e.what()) + \\\"}\\\"; }\\n    std::cout << \\\"{\\\\\\\"jsonrpc\\\\\\\":\\\\\\\"2.0\\\\\\\",\\\\\\\"id\\\\\\\":\\\" << id << \\\",\\\" << out << \\\"}\\\" << std::endl;\\n  }\\n  return 0;\\n}\\n\\n}  // namespace owl\\n\", \"guide.ar.md\": \"# كتابة إضافة لتطبيق OWL ROOT\\n\\nالإضافة برنامج صغير تكتبه، ويشغّله التطبيق داخل كالي. يعطيها المستخدم نصاً أو ملفاً أو مخرجات أداة، وتجيب ببيانات: جداول ونصوص وأوامر مقترحة. يرسم التطبيق الجواب بمظهره، بالعربية والإنجليزية، فلا حاجة إلى بناء واجهة.\\n\\nاكتبها بلغة Python أو Lua أو C++، أو بأي لغة تنتج برنامجاً يعمل على لينكس.\\n\\n## إضافتك الأولى في خمس دقائق\\n\\nفي التطبيق: افتح قسم الإضافات، واختر «إنشاء إضافة» من قائمة النقاط الثلاث، واكتب اسماً. ينشئ التطبيق مجلداً في كالي، ويشغّل المثال الذي فيه، ويقرأه من جديد كلما حفظت ملفاً.\\n\\nفي الطرفية، من مجلد أي مشروع:\\n\\n```\\n./owl-ext test\\n./owl-ext run count \\\"some words\\\"\\n./owl-ext pack\\n```\\n\\nالأمر `test` يشغّل الحالات الموجودة في `tests`، والأمر `run` يشغّل أمراً واحداً، والأمر `pack` يكتب ملف `.owlx` الذي يثبّته المستخدمون. كلها تعمل في الصندوق نفسه الذي يستعمله التطبيق.\\n\\n## محتوى المجلد\\n\\n| الملف | معناه |\\n|---|---|\\n| `owl.json` | التعريف: الاسم واللغة والصلاحيات وما تضيفه الإضافة |\\n| `main.py` أو `main.lua` أو `main.cpp` | شيفرتك |\\n| `owl.py` أو `owl.lua` أو `owl.hpp` | المكتبة التي تخاطب التطبيق. اتركها كما هي |\\n| `tests/*.json` | حالات الأمر `./owl-ext test`، ولا تدخل في الملف النهائي |\\n| `owl-ext` | الأداة، ولا تدخل في الملف النهائي |\\n| `Makefile` | للغة C++ فقط: يبني `bin/main` |\\n\\nيدخل كل ملف آخر في المجلد، ما عدا الملفات المخفية وملفات `.owlx` والملف `GUIDE.md`. الروابط مرفوضة.\\n\\n## التعريف\\n\\n```\\n{\\n  \\\"id\\\": \\\"acme.port-notes\\\",\\n  \\\"version\\\": \\\"1.0.0\\\",\\n  \\\"engine\\\": 1,\\n  \\\"publisher\\\": \\\"Acme\\\",\\n  \\\"name\\\": { \\\"ar\\\": \\\"ملاحظات المنافذ\\\", \\\"en\\\": \\\"Port notes\\\" },\\n  \\\"description\\\": { \\\"ar\\\": \\\"يشرح المنافذ المفتوحة.\\\", \\\"en\\\": \\\"Explains open ports.\\\" },\\n  \\\"runtime\\\": { \\\"type\\\": \\\"python\\\", \\\"main\\\": \\\"main.py\\\" },\\n  \\\"permissions\\\": [\\\"output.read\\\"],\\n  \\\"contributes\\\": {\\n    \\\"commands\\\": [{ \\\"id\\\": \\\"explain\\\", \\\"title\\\": { \\\"ar\\\": \\\"اشرح\\\", \\\"en\\\": \\\"Explain\\\" }, \\\"input\\\": \\\"text\\\" }],\\n    \\\"parsers\\\": [{ \\\"id\\\": \\\"scan\\\", \\\"program\\\": \\\"fakescan\\\", \\\"shows\\\": \\\"ports\\\" }]\\n  }\\n}\\n```\\n\\n- `id`: الناشر ثم نقطة ثم الاسم، بحروف إنجليزية صغيرة وأرقام والعلامة `-`. لا يتغير بعد النشر.\\n- `version`: ثلاثة أرقام. رقم التحديث أعلى دائماً.\\n- `name` و`description` و`title`: اللغتان مطلوبتان.\\n- `runtime.type`: القيمة `python` أو `lua`، أو `binary` لبرنامج مُصرَّف (x86-64، بربط ثابت).\\n\\nالأمر `./owl-ext check` يذكر الخطأ ومكانه والمتوقع بدلاً منه.\\n\\n## الأوامر\\n\\nالأمر زر في صفحة الإضافة. قيمة `input` هي `text` أو `file` أو `none`.\\n\\nبلغة Python:\\n\\n```\\nimport owl\\n\\n@owl.command(\\\"explain\\\")\\ndef explain(text):\\n    if not text.strip():\\n        raise owl.Refuse(owl.say(\\\"اكتب نصاً.\\\", \\\"Write a text.\\\"))\\n    return owl.view(\\n        owl.details({\\\"Length\\\": len(text)}),\\n        owl.table([\\\"Word\\\"], [[w] for w in text.split()]),\\n        title=\\\"Explained\\\",\\n    )\\n\\nowl.run()\\n```\\n\\nبلغة Lua:\\n\\n```\\nlocal owl = require \\\"owl\\\"\\n\\nowl.command(\\\"explain\\\", function(text)\\n  if text == \\\"\\\" then owl.refuse(owl.say(\\\"اكتب نصاً.\\\", \\\"Write a text.\\\")) end\\n  return owl.view{ owl.details{ { \\\"Length\\\", #text } }, title = \\\"Explained\\\" }\\nend)\\n\\nowl.run()\\n```\\n\\nبلغة C++:\\n\\n```\\n#include \\\"owl.hpp\\\"\\n\\nint main() {\\n  owl::command(\\\"explain\\\", [](const std::string& text) {\\n    if (text.empty()) throw owl::Refuse(owl::say(\\\"اكتب نصاً.\\\", \\\"Write a text.\\\"));\\n    return owl::View().title(\\\"Explained\\\").details({{\\\"Length\\\", std::to_string(text.size())}});\\n  });\\n  return owl::run();\\n}\\n```\\n\\nمع `\\\"input\\\": \\\"file\\\"` يختار المستخدم ملفاً، ويصلك اسمه ومحتواه: `file.name` و`file.data`. في C++ استعمل `owl::file_command`. لا يصلك مسار الملف أبداً.\\n\\n## محتوى الجواب\\n\\n| الجزء | ما يعرضه |\\n|---|---|\\n| `text` | نص عادي داخل إطار، مع أسطره كما هي |\\n| `note` | جملة واحدة للمستخدم |\\n| `table` | أعمدة وصفوف. عدد خلايا كل صف يساوي عدد الأعمدة |\\n| `details` | قائمة من اسم وقيمة |\\n| `commands` | أوامر تُكتب في الطرفية. يقرؤها المستخدم ويشغّلها بنفسه |\\n\\nيُعرض كل ذلك نصاً. لا يُرسم HTML، وتُحذف المحارف المخفية.\\n\\nالدالة `owl.say(arabic, english)` تعطي النص بلغة التطبيق.\\n\\n## المحللات\\n\\nيقرأ المحلل مخرجات برنامج إلى جداول النتائج في التطبيق. يحتاج الصلاحية `output.read`.\\n\\n```\\n@owl.parser(\\\"scan\\\")\\ndef scan(command, output):\\n    for line in output.splitlines():\\n        port, service = line.split()\\n        yield {\\\"port\\\": port, \\\"service\\\": service}\\n```\\n\\n| قيمة `shows` | المطلوب | الاختياري |\\n|---|---|---|\\n| `hosts` | `host` | |\\n| `ports` | `port` | `host`، `proto`، `service`، `version`، `state` |\\n| `paths` | `path` | `status`، `size`، `note` |\\n| `creds` | `login`، `password` | `service`، `host` |\\n| `cracked` | `plain` | `hash`، `user` |\\n\\nجرّبه على مخرجات محفوظة:\\n\\n```\\n./owl-ext parse scan output.txt\\n```\\n\\n## الصلاحيات\\n\\n| الصلاحية | ما تسمح به |\\n|---|---|\\n| `output.read` | قراءة مخرجات البرامج التي تعلنها محللاتك |\\n| `terminal.suggest` | اقتراح أوامر |\\n| `storage` | حفظ بيانات خاصة بك بين مرات التشغيل، حتى 1 ميغابايت |\\n\\nاطلب ما تستعمله فقط. يرى المستخدم القائمة قبل التثبيت، ويستطيع سحب أي صلاحية لاحقاً، فاحسب حساب غيابها. الأمر `./owl-ext run ... --deny storage` يريك ما يحدث عندئذ.\\n\\nالحفظ: `owl.save(\\\"key\\\", value)` و`owl.load(\\\"key\\\", otherwise)`. في C++ تكون القيمة نصاً.\\n\\n## الصندوق\\n\\nيعمل برنامجك بلا شبكة، ولا يصل إلى ملفات المستخدم، ولا يرى البرامج الأخرى. يقرأ `/usr` وملفاته في `/ext`، ولا يكتب إلا في `/tmp`، ويُفرَّغ عند توقفه. حدوده 256 ميغابايت و32 عملية، و60 ثانية للأمر، و10 ثوانٍ للمحلل. يتوقف بعد دقيقة بلا استعمال، فلا تترك شيئاً مهماً في الذاكرة.\\n\\nفي Python المكتبة القياسية وحدها. لاستعمال مكتبة أخرى ضع مصدرها في مجلدك.\\n\\n## الاختبارات\\n\\n```\\n[\\n  { \\\"name\\\": \\\"counts\\\", \\\"command\\\": \\\"explain\\\", \\\"text\\\": \\\"a b\\\", \\\"expect\\\": [\\\"Explained\\\", \\\"b\\\"] },\\n  { \\\"name\\\": \\\"asks for text\\\", \\\"command\\\": \\\"explain\\\", \\\"text\\\": \\\" \\\", \\\"refuses\\\": \\\"Write a text.\\\" },\\n  { \\\"name\\\": \\\"a file\\\", \\\"command\\\": \\\"inspect\\\", \\\"file\\\": \\\"sample.png\\\", \\\"expect\\\": \\\"PNG\\\" },\\n  { \\\"name\\\": \\\"reads ports\\\", \\\"parser\\\": \\\"scan\\\", \\\"output\\\": \\\"22 ssh\\\\n\\\", \\\"rows\\\": [{ \\\"port\\\": \\\"22\\\", \\\"service\\\": \\\"ssh\\\" }] }\\n]\\n```\\n\\nيمكن أيضاً إضافة `lang` (بقيمة `ar` أو `en`)، و`deny` (قائمة صلاحيات)، و`output_file` بدلاً من `output`. تبدأ المسارات من `tests`.\\n\\n## عند حدوث خطأ\\n\\n- ما يطبعه برنامجك، وتفاصيل كل خطأ، في تبويب الحالة.\\n- تبويب الرسائل يعرض كل ما تبادله التطبيق وإضافتك. في الطرفية أضف `--messages`.\\n- العبارة `ended before it answered` تعني أن البرنامج توقف، أو تجاوز حد الذاكرة.\\n- لا تأتي Lua مع كل نسخة من كالي: `sudo apt install lua5.4`.\\n\\n## لغة أخرى\\n\\nتقرأ المكتبة أسطراً وتكتب أسطراً فقط، فتستطيع أي لغة الاستغناء عنها. كل رسالة سطر واحد من JSON-RPC 2.0. يكتب التطبيق في مدخلك ويقرأ مخرجك، وقناة الأخطاء هي السجل.\\n\\n| يرسل التطبيق | تجيب في `result` |\\n|---|---|\\n| `initialize` `{engine, id, lang, permissions}` | `{}` |\\n| `command.run` `{command, text}` أو `{command, file: {name, data}}` | `{\\\"view\\\": {\\\"title\\\", \\\"blocks\\\", \\\"commands\\\"}}` |\\n| `parser.run` `{parser, command, output}` | `{\\\"rows\\\": [{...}]}` |\\n\\n```\\n> {\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"method\\\":\\\"command.run\\\",\\\"params\\\":{\\\"command\\\":\\\"explain\\\",\\\"text\\\":\\\"hi\\\"}}\\n< {\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"view\\\":{\\\"title\\\":\\\"Explained\\\",\\\"blocks\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"hi\\\"}],\\\"commands\\\":[]}}}\\n```\\n\\n- الجزء واحد من: `{\\\"type\\\":\\\"text\\\",\\\"text\\\"}` و`{\\\"type\\\":\\\"note\\\",\\\"text\\\"}` و`{\\\"type\\\":\\\"table\\\",\\\"columns\\\",\\\"rows\\\"}` و`{\\\"type\\\":\\\"details\\\",\\\"items\\\":[{\\\"label\\\",\\\"value\\\"}]}`.\\n- القيمة `data` للملف بترميز base64.\\n- لرفض طلب: `{\\\"error\\\": {\\\"code\\\": 1, \\\"message\\\": \\\"a sentence for the user\\\"}}`.\\n- لحفظ بيانات أرسل `storage.get` `{key}` أو `storage.set` `{key, value}` بمعرّف من عندك، واقرأ الجواب قبل أن تكمل.\\n- يصل طلب واحد في كل مرة، وحد الرسالة 8 ميغابايت.\\n\\nداخل `engine` 1 لا يُحذف حقل ولا يتغير معناه. الحقول الجديدة اختيارية، فتجاهل ما لا تعرفه.\\n\\n## المشاركة\\n\\nالأمر `./owl-ext pack` يكتب ملفاً واحداً. يثبّته المستخدمون من قائمة النقاط الثلاث في قسم الإضافات، «تثبيت من ملف»، ويظهر أنه غير مراجع.\\n\\nلعرضها في المتجر، انشر مصدرها ثم أرسل طلباً فيه عنوان المصدر ورقم الالتزام. يقرأ الفريق المصدر ويبني الملف بنفسه ويوقّعه. الخطوات في https://github.com/amor1r00/owl-root-packs، في الملف PUBLISHING.md.\\n\\nيجوز لك نسخ المكتبة والأداة والقوالب وهذا الدليل وتعديلها ونشرها مع إضافتك.\\n\", \"guide.en.md\": \"# Writing an extension for OWL ROOT\\n\\nAn extension is a small program of yours that the app runs inside Kali. The user gives it a text, a file or the output of a tool, and it answers with data: tables, texts and suggested commands. The app draws the answer in its own look, in Arabic and English, so there is no interface to build.\\n\\nWrite it in Python, Lua or C++. Any language that makes a Linux program works.\\n\\n## Five minutes to the first one\\n\\nIn the app: open Extensions, choose Create an extension from the three dots, and give it a name. The app makes a folder in Kali, runs the example in it, and reads it again whenever you save a file.\\n\\nIn a terminal, from any project's folder:\\n\\n```\\n./owl-ext test\\n./owl-ext run count \\\"some words\\\"\\n./owl-ext pack\\n```\\n\\n`test` runs the cases in `tests`, `run` runs one command, and `pack` writes the `.owlx` file that users install. Everything runs in the same box as in the app.\\n\\n## What is in the folder\\n\\n| File | What it is |\\n|---|---|\\n| `owl.json` | The manifest: name, language, permissions, and what the extension adds |\\n| `main.py`, `main.lua` or `main.cpp` | Your code |\\n| `owl.py`, `owl.lua` or `owl.hpp` | The library that speaks to the app. Leave it as it is |\\n| `tests/*.json` | Cases for `./owl-ext test`. They are not packed |\\n| `owl-ext` | The tool. It is not packed |\\n| `Makefile` | C++ only: builds `bin/main` |\\n\\nEverything else in the folder is packed too, except hidden files, `.owlx` files and `GUIDE.md`. Links are refused.\\n\\n## The manifest\\n\\n```\\n{\\n  \\\"id\\\": \\\"acme.port-notes\\\",\\n  \\\"version\\\": \\\"1.0.0\\\",\\n  \\\"engine\\\": 1,\\n  \\\"publisher\\\": \\\"Acme\\\",\\n  \\\"name\\\": { \\\"ar\\\": \\\"ملاحظات المنافذ\\\", \\\"en\\\": \\\"Port notes\\\" },\\n  \\\"description\\\": { \\\"ar\\\": \\\"يشرح المنافذ المفتوحة.\\\", \\\"en\\\": \\\"Explains open ports.\\\" },\\n  \\\"runtime\\\": { \\\"type\\\": \\\"python\\\", \\\"main\\\": \\\"main.py\\\" },\\n  \\\"permissions\\\": [\\\"output.read\\\"],\\n  \\\"contributes\\\": {\\n    \\\"commands\\\": [{ \\\"id\\\": \\\"explain\\\", \\\"title\\\": { \\\"ar\\\": \\\"اشرح\\\", \\\"en\\\": \\\"Explain\\\" }, \\\"input\\\": \\\"text\\\" }],\\n    \\\"parsers\\\": [{ \\\"id\\\": \\\"scan\\\", \\\"program\\\": \\\"fakescan\\\", \\\"shows\\\": \\\"ports\\\" }]\\n  }\\n}\\n```\\n\\n- `id`: publisher.name, in small English letters, digits and `-`. It never changes after you publish.\\n- `version`: three numbers. An update has a higher one.\\n- `name`, `description`, `title`: both languages are required.\\n- `runtime.type`: `python`, `lua`, or `binary` for a compiled program (x86-64, linked statically).\\n\\n`./owl-ext check` says what is wrong, where, and what is expected.\\n\\n## Commands\\n\\nA command is a button on the extension's page. Its `input` is `text`, `file` or `none`.\\n\\nPython:\\n\\n```\\nimport owl\\n\\n@owl.command(\\\"explain\\\")\\ndef explain(text):\\n    if not text.strip():\\n        raise owl.Refuse(owl.say(\\\"اكتب نصاً.\\\", \\\"Write a text.\\\"))\\n    return owl.view(\\n        owl.details({\\\"Length\\\": len(text)}),\\n        owl.table([\\\"Word\\\"], [[w] for w in text.split()]),\\n        title=\\\"Explained\\\",\\n    )\\n\\nowl.run()\\n```\\n\\nLua:\\n\\n```\\nlocal owl = require \\\"owl\\\"\\n\\nowl.command(\\\"explain\\\", function(text)\\n  if text == \\\"\\\" then owl.refuse(owl.say(\\\"اكتب نصاً.\\\", \\\"Write a text.\\\")) end\\n  return owl.view{ owl.details{ { \\\"Length\\\", #text } }, title = \\\"Explained\\\" }\\nend)\\n\\nowl.run()\\n```\\n\\nC++:\\n\\n```\\n#include \\\"owl.hpp\\\"\\n\\nint main() {\\n  owl::command(\\\"explain\\\", [](const std::string& text) {\\n    if (text.empty()) throw owl::Refuse(owl::say(\\\"اكتب نصاً.\\\", \\\"Write a text.\\\"));\\n    return owl::View().title(\\\"Explained\\\").details({{\\\"Length\\\", std::to_string(text.size())}});\\n  });\\n  return owl::run();\\n}\\n```\\n\\nWith `\\\"input\\\": \\\"file\\\"`, the user chooses a file and you get its name and its bytes: `file.name` and `file.data`. In C++ use `owl::file_command`. You never get a path.\\n\\n## What an answer holds\\n\\n| Part | What it shows |\\n|---|---|\\n| `text` | Plain text in a frame, its line breaks kept |\\n| `note` | One sentence to the user |\\n| `table` | Columns and rows. Every row has as many cells as there are columns |\\n| `details` | A list of label and value |\\n| `commands` | Commands to type into the terminal. The user reads them and runs them |\\n\\nAll of it is shown as text. HTML is not drawn, and hidden characters are removed.\\n\\n`owl.say(arabic, english)` gives the text in the language of the app.\\n\\n## Parsers\\n\\nA parser reads the output of a program into the app's own result tables. It needs the permission `output.read`.\\n\\n```\\n@owl.parser(\\\"scan\\\")\\ndef scan(command, output):\\n    for line in output.splitlines():\\n        port, service = line.split()\\n        yield {\\\"port\\\": port, \\\"service\\\": service}\\n```\\n\\n| `shows` | Required | Optional |\\n|---|---|---|\\n| `hosts` | `host` | |\\n| `ports` | `port` | `host`, `proto`, `service`, `version`, `state` |\\n| `paths` | `path` | `status`, `size`, `note` |\\n| `creds` | `login`, `password` | `service`, `host` |\\n| `cracked` | `plain` | `hash`, `user` |\\n\\nTry it on a saved output:\\n\\n```\\n./owl-ext parse scan output.txt\\n```\\n\\n## Permissions\\n\\n| Permission | What it allows |\\n|---|---|\\n| `output.read` | Reading the output of the programs your parsers name |\\n| `terminal.suggest` | Suggesting commands |\\n| `storage` | Keeping up to 1 MB of your own between runs |\\n\\nAsk only for what you use. The user sees the list before installing and can take each one back later, so handle its absence. `./owl-ext run ... --deny storage` shows what happens then.\\n\\nStorage: `owl.save(\\\"key\\\", value)` and `owl.load(\\\"key\\\", otherwise)`. In C++ the value is a text.\\n\\n## The box\\n\\nYour program runs without network, without the user's files, and without seeing other programs. It reads `/usr` and its own files in `/ext`, and writes only to `/tmp`, which is emptied when it stops. It may use 256 MB, 32 processes, 60 seconds for a command and 10 for a parser. It is stopped after a minute without use, so keep nothing important in memory.\\n\\nPython has its standard library only. For anything else, put the source of the package in your folder.\\n\\n## Tests\\n\\n```\\n[\\n  { \\\"name\\\": \\\"counts\\\", \\\"command\\\": \\\"explain\\\", \\\"text\\\": \\\"a b\\\", \\\"expect\\\": [\\\"Explained\\\", \\\"b\\\"] },\\n  { \\\"name\\\": \\\"asks for text\\\", \\\"command\\\": \\\"explain\\\", \\\"text\\\": \\\" \\\", \\\"refuses\\\": \\\"Write a text.\\\" },\\n  { \\\"name\\\": \\\"a file\\\", \\\"command\\\": \\\"inspect\\\", \\\"file\\\": \\\"sample.png\\\", \\\"expect\\\": \\\"PNG\\\" },\\n  { \\\"name\\\": \\\"reads ports\\\", \\\"parser\\\": \\\"scan\\\", \\\"output\\\": \\\"22 ssh\\\\n\\\", \\\"rows\\\": [{ \\\"port\\\": \\\"22\\\", \\\"service\\\": \\\"ssh\\\" }] }\\n]\\n```\\n\\nAlso `lang` (`ar` or `en`), `deny` (a list of permissions), and `output_file` in place of `output`. Paths begin in `tests`.\\n\\n## When something goes wrong\\n\\n- What you print, and every traceback, is in the Status tab.\\n- The Messages tab shows what the app and your extension sent each other. In the terminal, add `--messages`.\\n- `ended before it answered`: the program stopped or used more than its memory.\\n- Lua is not part of every Kali: `sudo apt install lua5.4`.\\n\\n## Another language\\n\\nThe library only reads and writes lines, so any language can do without it. Each message is one line of JSON-RPC 2.0. The app writes to your input and reads your output; your error output is the log.\\n\\n| The app sends | You answer with `result` |\\n|---|---|\\n| `initialize` `{engine, id, lang, permissions}` | `{}` |\\n| `command.run` `{command, text}` or `{command, file: {name, data}}` | `{\\\"view\\\": {\\\"title\\\", \\\"blocks\\\", \\\"commands\\\"}}` |\\n| `parser.run` `{parser, command, output}` | `{\\\"rows\\\": [{...}]}` |\\n\\n```\\n> {\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"method\\\":\\\"command.run\\\",\\\"params\\\":{\\\"command\\\":\\\"explain\\\",\\\"text\\\":\\\"hi\\\"}}\\n< {\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"view\\\":{\\\"title\\\":\\\"Explained\\\",\\\"blocks\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"hi\\\"}],\\\"commands\\\":[]}}}\\n```\\n\\n- A block is `{\\\"type\\\":\\\"text\\\",\\\"text\\\"}`, `{\\\"type\\\":\\\"note\\\",\\\"text\\\"}`, `{\\\"type\\\":\\\"table\\\",\\\"columns\\\",\\\"rows\\\"}` or `{\\\"type\\\":\\\"details\\\",\\\"items\\\":[{\\\"label\\\",\\\"value\\\"}]}`.\\n- `data` of a file is base64.\\n- To refuse a request: `{\\\"error\\\": {\\\"code\\\": 1, \\\"message\\\": \\\"a sentence for the user\\\"}}`.\\n- To keep data, send `storage.get` `{key}` or `storage.set` `{key, value}` with an id of your own, and read the answer before you go on.\\n- One request comes at a time, and a message holds at most 8 MB.\\n\\nWithin `engine` 1 no field is removed and none changes its meaning. New fields are optional, so ignore what you do not know.\\n\\n## Sharing it\\n\\n`./owl-ext pack` writes one file. Users install it from the three dots in Extensions, Install from file. It is marked as not reviewed.\\n\\nTo offer it in the store, publish its source and send a request with the address and the commit. The team reads the source, builds the file itself and signs it. The steps are in https://github.com/amor1r00/owl-root-packs, in PUBLISHING.md.\\n\\nYou may copy, change and publish the library, the tool, the templates and this guide with your extension.\\n\", \"templates/tests.json\": \"[\\n  { \\\"name\\\": \\\"counts words\\\", \\\"command\\\": \\\"count\\\", \\\"text\\\": \\\"one three one\\\", \\\"expect\\\": [\\\"About this text\\\", \\\"3\\\", \\\"three\\\"] },\\n  { \\\"name\\\": \\\"answers in Arabic\\\", \\\"command\\\": \\\"count\\\", \\\"text\\\": \\\"سلام\\\", \\\"lang\\\": \\\"ar\\\", \\\"expect\\\": [\\\"إحصاء النص\\\"] },\\n  { \\\"name\\\": \\\"asks for text\\\", \\\"command\\\": \\\"count\\\", \\\"text\\\": \\\"  \\\", \\\"refuses\\\": \\\"Write some text first.\\\" }\\n]\\n\", \"templates/python/main.py\": \"import owl\\n\\n\\n@owl.command(\\\"count\\\")\\ndef count(text):\\n    words = text.split()\\n    if not words:\\n        raise owl.Refuse(owl.say(\\\"اكتب نصاً أولاً.\\\", \\\"Write some text first.\\\"))\\n    longest = sorted(set(words), key=len, reverse=True)[:10]\\n    return owl.view(\\n        owl.details({owl.say(\\\"الكلمات\\\", \\\"Words\\\"): len(words), owl.say(\\\"الأحرف\\\", \\\"Characters\\\"): len(text)}),\\n        owl.table([owl.say(\\\"الكلمة\\\", \\\"Word\\\"), owl.say(\\\"الطول\\\", \\\"Length\\\")], [[w, len(w)] for w in longest]),\\n        title=owl.say(\\\"إحصاء النص\\\", \\\"About this text\\\"),\\n    )\\n\\n\\nowl.run()\\n\", \"templates/lua/main.lua\": \"local owl = require \\\"owl\\\"\\n\\nowl.command(\\\"count\\\", function(text)\\n  local seen, words, total = {}, {}, 0\\n  for w in text:gmatch(\\\"%S+\\\") do\\n    total = total + 1\\n    if not seen[w] then\\n      seen[w] = true\\n      words[#words + 1] = { w, utf8.len(w) or #w }\\n    end\\n  end\\n  if total == 0 then owl.refuse(owl.say(\\\"اكتب نصاً أولاً.\\\", \\\"Write some text first.\\\")) end\\n  table.sort(words, function(a, b) return a[2] > b[2] end)\\n  return owl.view{\\n    owl.details{ { owl.say(\\\"الكلمات\\\", \\\"Words\\\"), total }, { owl.say(\\\"الأحرف\\\", \\\"Characters\\\"), utf8.len(text) or #text } },\\n    owl.table({ owl.say(\\\"الكلمة\\\", \\\"Word\\\"), owl.say(\\\"الطول\\\", \\\"Length\\\") }, { table.unpack(words, 1, 10) }),\\n    title = owl.say(\\\"إحصاء النص\\\", \\\"About this text\\\"),\\n  }\\nend)\\n\\nowl.run()\\n\", \"templates/cpp/main.cpp\": \"#include \\\"owl.hpp\\\"\\n#include <algorithm>\\n#include <set>\\n#include <sstream>\\n\\nint main() {\\n  owl::command(\\\"count\\\", [](const std::string& text) {\\n    std::istringstream in(text);\\n    std::vector<std::string> words;\\n    for (std::string w; in >> w;) words.push_back(w);\\n    if (words.empty()) throw owl::Refuse(owl::say(\\\"اكتب نصاً أولاً.\\\", \\\"Write some text first.\\\"));\\n\\n    // An Arabic letter takes two bytes: count the bytes that begin a character.\\n    auto length = [](const std::string& s) { return std::count_if(s.begin(), s.end(), [](unsigned char c) { return (c & 0xC0) != 0x80; }); };\\n    const std::set<std::string> once(words.begin(), words.end());\\n    std::vector<std::string> longest(once.begin(), once.end());\\n    std::stable_sort(longest.begin(), longest.end(), [&](auto& a, auto& b) { return length(a) > length(b); });\\n    std::vector<std::vector<std::string>> rows;\\n    for (size_t i = 0; i < longest.size() && i < 10; ++i) rows.push_back({longest[i], std::to_string(length(longest[i]))});\\n\\n    return owl::View()\\n        .title(owl::say(\\\"إحصاء النص\\\", \\\"About this text\\\"))\\n        .details({{owl::say(\\\"الكلمات\\\", \\\"Words\\\"), std::to_string(words.size())}, {owl::say(\\\"الأحرف\\\", \\\"Characters\\\"), std::to_string(length(text))}})\\n        .table({owl::say(\\\"الكلمة\\\", \\\"Word\\\"), owl::say(\\\"الطول\\\", \\\"Length\\\")}, rows);\\n  });\\n  return owl::run();\\n}\\n\", \"templates/cpp/Makefile\": \"# Static, so it runs on every Kali.\\nbin/main: main.cpp owl.hpp\\n\\tmkdir -p bin\\n\\tg++ -std=c++17 -O2 -Wall -static -s main.cpp -o bin/main\\n\"}"))
+# ---- start ----
+if __name__ == "__main__":
+    main()

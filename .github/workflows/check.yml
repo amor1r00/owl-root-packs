@@ -1,0 +1,42 @@
+name: Check a submission
+
+# Runs strangers' code, so it has nothing to steal: no secrets, a token that only reads, and
+# the tools of the main branch, never those of the request. Passing it is not acceptance: a
+# person reads the source, and only the team's signature puts an extension in the store.
+on:
+  pull_request:
+    paths: ["extensions/**", "publishers/**"]
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: request
+          persist-credentials: false
+      - name: What the box and the builds need
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap lua5.4 g++ make
+          # Ubuntu keeps programs without a profile from making the box.
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Check
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: python3 base/tools/owl-store.py request base --repo request --author "$AUTHOR" --report "$GITHUB_STEP_SUMMARY"
