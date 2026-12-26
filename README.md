@@ -1,6 +1,6 @@
 # OWL ROOT packs and extensions
 
-What the OWL ROOT team has reviewed for the application's store: content packs (tools, recipes, themes and output parsers) and extensions with code. The application reads them from here (Extensions > Store). Extensions with code need OWL ROOT 0.1.0-beta.64 or later.
+What the OWL ROOT team has reviewed for the application's store: content packs (tools, recipes, themes, output parsers and moving backdrops) and extensions with code. The application reads them from here (Extensions > Store). Extensions with code need OWL ROOT 0.1.0-beta.64 or later, and moving backdrops need 0.1.0-beta.78 or later.
 
 - `store.json`: the signed list the application reads.
 - `packs/<id>/<version>.owlpack`: content packs. They hold data only.
@@ -18,7 +18,7 @@ Application: [night-root-releases](https://github.com/amor1r00/night-root-releas
 
 # حزم OWL ROOT وإضافاته
 
-ما راجعه فريق OWL ROOT لمتجر التطبيق: حزم محتوى (أدوات ووصفات ومظاهر ومحللات مخرجات) وإضافات شيفرة. يقرؤها التطبيق من هنا (الإضافات > المتجر). تحتاج إضافات الشيفرة إصدار OWL ROOT رقم 0.1.0-beta.64 أو أحدث.
+ما راجعه فريق OWL ROOT لمتجر التطبيق: حزم محتوى (أدوات ووصفات ومظاهر ومحللات مخرجات وخلفيات متحركة) وإضافات شيفرة. يقرؤها التطبيق من هنا (الإضافات > المتجر). تحتاج إضافات الشيفرة إصدار OWL ROOT رقم 0.1.0-beta.64 أو أحدث، وتحتاج الخلفيات المتحركة الإصدار 0.1.0-beta.78 أو أحدث.
 
 - `store.json`: القائمة الموقّعة التي يقرؤها التطبيق.
 - `packs/<id>/<version>.owlpack`: حزم المحتوى، وهي بيانات فقط.

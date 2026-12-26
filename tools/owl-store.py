@@ -6,14 +6,16 @@ team, and in the store's repository for every request.
   owl-store build <id>                  the same, then writes extensions/<id>/<version>.owlx
   owl-store request <base> [--author X] checks what a request changes against the repository
                                         as it was in the folder <base>
+  owl-store pack <id>                   checks a pack of moving backdrops
   owl-store verify <publisher>          looks for the publisher's mark on their own site
 
 --repo PATH: the store's folder (default: this one). --report FILE: also writes the report
 there, as Markdown.
 
 An author sends where the source is and which commit, never a built file. What users install
-is made here from that source, in a box without network, so it is what was read. A problem
-stops the request. A note is something a person has to look at.
+is made here from that source, in a box without network, so it is what was read. A pack of
+moving backdrops holds no code, so its file itself is sent. A problem stops the request. A note
+is something a person has to look at.
 """
 import argparse
 import ast
@@ -45,7 +47,17 @@ def tool():
     return m
 
 
+def scenes():
+    """owl_backdrop, which holds the limits of backdrops: beside this file, or in sdk."""
+    path = next(p for p in (HERE + "/owl_backdrop.py", HERE + "/../sdk/backdrop/owl_backdrop.py") if os.path.exists(p))
+    spec = importlib.util.spec_from_file_location("owl_backdrop", path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
 ext = tool()
+VERSION = re.compile(r"(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})")
 ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\.[a-z0-9][a-z0-9-]{0,39}\Z")
 PUBLISHER = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\Z")
 SOURCE = re.compile(r"https://(github\.com|gitlab\.com|codeberg\.org)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
@@ -78,7 +90,7 @@ class Report:
         self.title, self.problems, self.notes, self.facts = title, [], [], []
 
     def text(self):
-        out = [f"## {self.title}", "", "**Refused until fixed**" if self.problems else "**Passed. A person reads the source next**", ""]
+        out = [f"## {self.title}", "", "**Refused until fixed**" if self.problems else "**Passed. A person from the team looks at it next**", ""]
         for name, items in (("Problems", self.problems), ("To look at", self.notes), ("Facts", self.facts)):
             if items:
                 out += [f"### {name}", ""] + [f"- {i}" for i in dict.fromkeys(items)] + [""]
@@ -260,7 +272,7 @@ def like(a, b):
     return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
 
 
-def who(repo, name, r, claimed=None):
+def who(repo, name, r, claimed=None, where="owl.json"):
     """The publisher's own file; the rules of names."""
     try:
         p = read_json(os.path.join(repo, "publishers", name + ".json"))
@@ -278,7 +290,7 @@ def who(repo, name, r, claimed=None):
         if other.endswith(".json") and o != name and (like(o, name) or like(read_json(os.path.join(repo, "publishers", other)).get("name", ""), p["name"])):
             r.problems.append(f"{quiet(name)} reads like the publisher {quiet(o)}, who is already here")
     if claimed is not None and claimed != p["name"]:
-        r.problems.append(f"owl.json says the publisher is {quiet(claimed)}, and publishers/{name}.json says {quiet(p['name'])}")
+        r.problems.append(f"{where} says the publisher is {quiet(claimed)}, and publishers/{name}.json says {quiet(p['name'])}")
     return p
 
 
@@ -337,6 +349,43 @@ def check(repo, id, r, origin=None):
         return None if r.problems else (text, m, x)
     finally:
         shutil.rmtree(top, ignore_errors=True)
+
+
+def pack(repo, id, r, new=None):
+    """What a machine can say about a pack of backdrops. `new`: the version that is sent."""
+    if not ID.match(id):
+        raise Stop(f"{quiet(id)} is not an id: publisher.name")
+    top = os.path.join(repo, "packs", id)
+    there = [n for n in (os.listdir(top) if os.path.isdir(top) else []) if n.endswith(".owlpack")]
+    if not there or any(not VERSION.fullmatch(n[:-8]) for n in there):
+        raise Stop(f"packs/{id} holds files named by their version: 1.0.0.owlpack")
+    newest = new or max((n[:-8] for n in there), key=version)
+    path = os.path.join(top, newest + ".owlpack")
+    if os.path.getsize(path) > 2 << 20:
+        raise Stop("the pack is larger than 2 MiB")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except UnicodeDecodeError:
+        raise Stop("the pack is not text")
+    r.problems += [quiet(p, 300) for p in scenes().problems(text)]
+    if r.problems:
+        return
+    p = json.loads(text)
+    if (p["id"], p["packVersion"]) != (id, newest):
+        r.problems.append(f"the file says it is {quiet(p['id'])} {quiet(p['packVersion'])}, and its place says {id} {newest}")
+    who(repo, id.split(".")[0], r, p["publisher"], "the pack")
+    older = [n[:-8] for n in there if n[:-8] != newest]
+    if older and version(newest) <= max(map(version, older)):
+        r.problems.append(f"{newest} is not higher than {max(older, key=version)}")
+    for k in ("name_en", "description_ar", "description_en"):
+        if k not in p:
+            r.notes.append(f"it has no {k}")
+    words = [w for b in p["backdrops"] for w in b.get("words", {}).get("list", [])]
+    if words:
+        r.notes.append("its words, to read: " + ", ".join(map(quiet, words)))
+    r.notes.append("open it in the application: is it the author's own, is it what it says, and is it pleasant to look at?")
+    r.facts += [f"{quiet(p['name'])} {newest}, {len(text) // 1024 + 1} KB, no code", "Scenes: " + ", ".join(f"{quiet(b['name'])} ({len(b['points']) * 3 // 4 // 16} points)" for b in p["backdrops"])]
 
 
 def judge(repo, id, m, x, r):
@@ -410,13 +459,20 @@ def request(a):
         return r
     ids = {m[1] for c in changed if (m := re.fullmatch(r"extensions/([^/]+)/submission\.json", c))}
     names = {m[1] for c in changed if (m := re.fullmatch(r"publishers/([^/]+)\.json", c))}
-    rest = [c for c in changed if not re.fullmatch(r"extensions/[^/]+/submission\.json|publishers/[^/]+\.json", c)]
+    sent = [m.groups() for c in changed if (m := re.fullmatch(r"packs/([^/]+)/([^/]+)\.owlpack", c))]
+    rest = [c for c in changed if not re.fullmatch(r"extensions/[^/]+/submission\.json|packs/[^/]+/[^/]+\.owlpack|publishers/[^/]+\.json", c)]
     if rest:
-        r.problems.append("a request changes only extensions/<id>/submission.json and publishers/<name>.json. Also changed: " + ", ".join(map(quiet, rest[:10])))
-    if len(ids) != 1 or not all(map(ID.match, ids)):
-        r.problems.append("send one extension in each request: extensions/<publisher>.<name>/submission.json")
+        r.problems.append("a request changes only extensions/<id>/submission.json or packs/<id>/<version>.owlpack, and publishers/<name>.json. Also changed: " + ", ".join(map(quiet, rest[:10])))
+    if len(ids) + len(sent) != 1 or not all(ID.match(i) for i in [*ids, *(i for i, _ in sent)]):
+        r.problems.append("send one thing in each request: extensions/<publisher>.<name>/submission.json, or one new file packs/<publisher>.<name>/<version>.owlpack")
         return r
-    id = ids.pop()
+    id, new = sent[0] if sent else (ids.pop(), None)
+    if new and os.path.exists(os.path.join(a.base, "packs", id, new + ".owlpack")):
+        r.problems.append(f"{id} {new} is already published, and a published version never changes. Send a higher one.")
+    if new and not os.path.exists(os.path.join(a.repo, "packs", id, new + ".owlpack")):
+        r.problems.append("a request does not remove a published version. Ask for that in an issue.")
+    if os.path.isdir(os.path.join(a.base, "extensions" if new else "packs", id)):
+        r.problems.append(f"{id} is already the name of another kind of extension")
     r.title = id
     name = id.split(".")[0]
     if names - {name}:
@@ -431,7 +487,9 @@ def request(a):
         r.notes.append("changes the publisher's name, accounts or site: is it still them?")
     if not known:
         r.notes.append("a new publisher: read who they are")
-    if not r.problems:
+    if not r.problems and new:
+        pack(a.repo, id, r, new)
+    elif not r.problems:
         check(a.repo, id, r)
     return r
 
@@ -488,7 +546,7 @@ def verify(a):
 
 def main():
     p = argparse.ArgumentParser(usage=__doc__)
-    p.add_argument("do", choices=["check", "build", "request", "verify"])
+    p.add_argument("do", choices=["check", "build", "request", "verify", "pack"])
     p.add_argument("what")
     p.add_argument("--repo", default=".")
     p.add_argument("--report")
@@ -502,11 +560,17 @@ def main():
         elif a.do == "check":
             r = Report(a.what)
             check(a.repo, a.what, r, a.origin)
+        elif a.do == "pack":
+            r = Report(a.what)
+            pack(a.repo, a.what, r)
         else:
             r = {"build": build, "verify": verify}[a.do](a)
     except Stop as e:
         r = Report(quiet(a.what))
         r.problems.append(str(e))
+    except subprocess.TimeoutExpired as e:
+        r = Report(quiet(a.what))
+        r.problems.append(f"{os.path.basename(e.cmd[0])} did not finish in {e.timeout:.0f} seconds. Try again; a smaller project history helps")
     print(r.text())
     if a.report:
         with open(a.report, "a", encoding="utf-8") as f:

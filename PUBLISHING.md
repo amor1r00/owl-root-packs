@@ -2,6 +2,8 @@
 
 You keep your source in your own public repository. You send its address and one commit. The team reads that commit, builds the file users install, signs it, and lists it. You never send a built file.
 
+Moving backdrops are simpler: they hold no code, so you send the file itself. See [Publishing a moving backdrop](#publishing-a-moving-backdrop).
+
 ## Before you ask
 
 - The source is public on GitHub, GitLab or Codeberg, and has a `LICENSE`.
@@ -28,6 +30,16 @@ Open a request here with two files:
 An update is the same: a new commit in `submission.json`, and a higher version in `owl.json`.
 
 A check runs on the request and says what to fix. You can run it yourself in Kali: `python3 tools/owl-store.py check <you>.<name>`.
+
+## Publishing a moving backdrop
+
+A backdrop is only points, colors and movements, and the application draws it. Make it in the application (Extensions, the menu with three dots, Make a moving backdrop), or with `tools/owl_backdrop.py`. The guide is `tools/backdrops.en.md`.
+
+1. Check it: `python3 owl_backdrop.py check my.owlpack`. Look at it in the application, also while it stands still.
+2. Open a request here that adds one file: `packs/<you>.<name>/<version>.owlpack`. The name and the version are those inside the file. The first time, add `publishers/<you>.json` as above.
+3. A check runs and says what to fix. Then a person of the team opens it in the application, and the team signs the list.
+
+Send only your own work, or work whose license lets you publish it. Shots of films, faces of real people, and logos and characters of others are not accepted. A published version never changes: an update is a new file with a higher version.
 
 ## What happens next
 
@@ -67,6 +79,8 @@ The mark means the team made sure the name is yours. Put this file on the site i
 
 يبقى مصدرك في مستودعك العام. ترسل عنوانه ورقم التزام واحد. يقرأ الفريق ذلك الالتزام، ويبني منه الملف الذي يثبّته المستخدمون، ويوقّعه، ويضيفه إلى القائمة. لا ترسل ملفاً مبنياً أبداً.
 
+الخلفيات المتحركة أسهل: لا شيفرة فيها، فترسل الملف نفسه. انظر «نشر خلفية متحركة» أدناه.
+
 ## قبل الطلب
 
 - المصدر عام على GitHub أو GitLab أو Codeberg، وفيه ملف `LICENSE`.
@@ -93,6 +107,16 @@ The mark means the team made sure the name is yours. Put this file on the site i
 التحديث كذلك: رقم التزام جديد في `submission.json`، ورقم إصدار أعلى في `owl.json`.
 
 يعمل فحص على الطلب ويذكر ما يلزم إصلاحه. تستطيع تشغيله بنفسك في كالي: `python3 tools/owl-store.py check <you>.<name>`.
+
+## نشر خلفية متحركة
+
+الخلفية نقاط وألوان وحركات فقط، ويرسمها التطبيق. اصنعها داخل التطبيق (قسم الإضافات، ثم قائمة النقاط الثلاث، ثم «اصنع خلفية متحركة»)، أو بالملف `tools/owl_backdrop.py`. الدليل في `tools/backdrops.ar.md`.
+
+1. افحصها: `python3 owl_backdrop.py check my.owlpack`. وانظر إليها في التطبيق، وهي ساكنة أيضاً.
+2. افتح طلباً هنا يضيف ملفاً واحداً: `packs/<you>.<name>/<version>.owlpack`. الاسم والإصدار هما المكتوبان داخل الملف. وأضف في المرة الأولى `publishers/<you>.json` كما سبق.
+3. يعمل فحص ويذكر ما يلزم إصلاحه. ثم يفتحها شخص من الفريق في التطبيق، ويوقّع الفريق القائمة.
+
+أرسل عملك أنت، أو عملاً تسمح رخصته بنشره. لا تُقبل لقطات الأفلام ولا وجوه أشخاص حقيقيين ولا شعارات الآخرين وشخصياتهم. والإصدار المنشور لا يتغير: التحديث ملف جديد برقم أعلى.
 
 ## ما يحدث بعد ذلك
 

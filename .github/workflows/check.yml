@@ -5,7 +5,7 @@ name: Check a submission
 # person reads the source, and only the team's signature puts an extension in the store.
 on:
   pull_request:
-    paths: ["extensions/**", "publishers/**"]
+    paths: ["extensions/**", "packs/**", "publishers/**"]
 
 permissions: {}
 
