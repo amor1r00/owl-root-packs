@@ -8,8 +8,8 @@
     s.save("galaxy.owlpack", id="you.galaxy", publisher="You")
 
 A backdrop is only data: points with a place, a colour and a letter, and movements chosen from a
-list. The application draws it. No code of yours runs there. The guide is guide.en.md and
-guide.ar.md, and galaxy.py is a whole example.
+list. The application draws it. No code of yours runs there. The guide is beside this
+file, in English and Arabic, and galaxy.py is a whole example.
 
     python3 owl_backdrop.py check galaxy.owlpack     what is wrong with a file, and where
 
@@ -198,7 +198,17 @@ class Scene:
         self.points.append((tuple(map(float, at)), colour, float(size), float(strength), letter, group, normal, way))
 
     def backdrop(self):
-        """The scene as it stands in a pack."""
+        """The scene as it stands in a pack, for whoever writes it in another language:
+
+        points  base64 of 16 bytes for each point, little-endian: x, y, z in thousandths (3 int16);
+                red, green, blue, 0 to 255, or light, white, 0 in a group of `accent`; strength in
+                hundredths; size in tenths; the letter's place in GLYPHS, 255 for any; the group;
+                the normal, -127 to 127 (3 int8), all 0 for loose dust.
+        ways    only with flow or typed: 14 bytes for each point of their groups, in the same order:
+                where its way ends and how it bends, in thousandths (6 int16), and `turn`, 0 to
+                65535 (uint16).
+        accent  the groups that take the colour of the user's theme.
+        view, move, words, sea, flow, blink, typed, scan, follow: as the methods above name them."""
         both = self.accent & self.plain
         if both:
             raise ValueError(f"group {min(both)} holds points in the accent colour and in other colours. Use two groups")

@@ -21,7 +21,7 @@ s.move(0, "sway", "y", 0.5, 0.4)
 s.save("cube.owlpack", id="you.cube", publisher="You")
 ```
 
-وتصلح أي لغة أخرى إذا كتبت ملف JSON نفسه. الصيغة في `schemas/pack.v1.schema.json`، والجزء الخاص بها هو `backdrop`.
+وتصلح أي لغة أخرى إذا كتبت ملف JSON نفسه. يصف `owl_backdrop.py` كل حقل حيث يكتبه، ويذكر أمر `check` فيه الخطأ ومكانه.
 
 ## المكان
 
